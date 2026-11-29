@@ -38,10 +38,14 @@ function toast(msg, ms = 2600) {
   const t = $('#toast'); t.textContent = msg; t.hidden = false;
   clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, ms);
 }
-function notice(html) {
+const notices = new Map();   // key → 一条提示（同一个 key 只留最新的）
+function notice(node, key = 'main') {
+  if (node) notices.set(key, node); else notices.delete(key);
   const n = $('#notice');
-  n.replaceChildren(...(html ? [html] : []));
-  n.hidden = !html;
+  const items = [...notices.values()].map(x => h('p', { class: 'notice-line' }, x));
+  if (items.length) items.push(h('button', { type: 'button', class: 'btn small', text: '知道了', onclick: () => { notices.clear(); notice(null); } }));
+  n.replaceChildren(...items);
+  n.hidden = !notices.size;
 }
 const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
 const isMobile = matchMedia('(hover: none) and (pointer: coarse)').matches;
@@ -127,6 +131,7 @@ async function pump() {
       r.status = 'working'; r.v++;
       renderList();
       const label = () => `正在处理 ${n}/${n + total() - 1}：${r.fileName}`;
+      let pos = null;          // PDF 第几页 / Word 第几张图
       showProgress(label(), null);
       try {
         const results = await processFile(r.file, {
@@ -136,9 +141,9 @@ async function pump() {
               const mb = x => (x / 1e6).toFixed(1);
               showProgress(s.total ? `第一次使用，正在下载认字模型 ${mb(s.got)} / ${mb(s.total)} MB（只下载一次）`
                 : `第一次使用，正在下载认字模型，已下载 ${mb(s.got)} MB（只下载一次）`, s.total ? s.got / s.total : null);
-            } else if (s.phase === 'pdf') showProgress(`${label()}（第 ${s.page}/${s.pages} 页）`, null);
-            else if (s.phase === 'word') showProgress(`${label()}（Word 里第 ${s.page}/${s.pages} 张图）`, null);
-            else if (s.phase === 'ocr') showProgress(`${label()}（认字中）`, null);
+            } else if (s.phase === 'pdf') { pos = { ...s, unit: '页' }; showProgress(`${label()}（第 ${s.page}/${s.pages} 页）`, (s.page - 1) / s.pages); }
+            else if (s.phase === 'word') { pos = { ...s, unit: '张图' }; showProgress(`${label()}（Word 里第 ${s.page}/${s.pages} 张图）`, (s.page - 1) / s.pages); }
+            else if (s.phase === 'ocr') showProgress(`${label()}（${pos ? `第 ${pos.page}/${pos.pages} ${pos.unit}，` : ''}认字中）`, pos ? (pos.page - 0.5) / pos.pages : null);
           },
         });
         // 已经下载过高精度模型：标准模式没对上的，自动用高精度再认一次
@@ -156,6 +161,7 @@ async function pump() {
         state.records.splice(idx, 1, ...made);
         made.forEach(persist);
         changed();
+        if (results.wordSummary) wordNotice(r.fileName, results.wordSummary);
       } catch (err) {
         console.error(err);
         if (!state.records.includes(r)) continue;
@@ -174,18 +180,31 @@ async function pump() {
 }
 
 /** 两次识别结果取更好的那个；用户手动选过的类别不动 */
+/** 处理完一个 Word：说明认出几张、跳过了哪些、为什么 */
+function wordNotice(fileName, sm) {
+  const parts = [`「${fileName}」认出 ${sm.found} 张发票`];
+  if (sm.notInvoice.length) parts.push(`第 ${sm.notInvoice.join('、')} 张图不像发票，已跳过（如果其中有发票，请把那张图单独截图上传）`);
+  if (sm.failed.length) parts.push(`${sm.failed.map(f => f.label).join('、')}没处理成（${sm.failed[0].reason}），已跳过`);
+  if (sm.unreadable.length) parts.push(`另有 ${sm.unreadable.length} 张图片打不开（${sm.unreadable[0].reason}），已跳过`);
+  if (parts.length > 1) notice(h('span', { text: parts.join('；') + '。' }), 'word:' + fileName);
+}
+
 function pickBetter(target, cand) {
   const score = x => x.checks.filter(c => c.ok === false).length + (x.fields.uncertain || []).length;
   if (score(cand) > score(target)) return false;
   const keepCat = target.categoryManual ? target.category : null;
+  const keepInfo = (target.fields?.notes || []).filter(n => n.kind === 'info');
   Object.assign(target, cand);
   if (keepCat) target.category = keepCat;
+  if (keepInfo.length) target.fields.notes = [...keepInfo, ...(target.fields.notes || []).filter(n => n.kind !== 'info')];
   return true;
 }
 
 function friendly(err) {
   const m = String(err?.message || err || '');
-  if (/HEIC|打不开|PDF|只支持|没找到|Word|读不了|不像发票|没有图片|截图后/.test(m)) return m;
+  if (/password|PasswordException/i.test(m)) return '这个 PDF 设了打开密码，读不了。请用不带密码的版本，或者截图后再上传。';
+  if (/Invalid PDF|PDF structure|InvalidPDF|MissingPDF|Unexpected server response/i.test(m)) return '这个 PDF 打不开（可能已经损坏或没下载完整）。请重新下载一份，或者截图后再上传。';
+  if (/[\u4e00-\u9fa5]/.test(m) && /HEIC|打不开|PDF|只支持|没找到|Word|读不了|不像发票|没有图片|截图后|OFD|空的|密码/.test(m)) return m;
   if (/下载失败|fetch|network|Failed to fetch|import/i.test(m)) return '网络不太好，认字需要的文件没下载下来。请检查网络后点「重试」。';
   if (/memory|内存|allocation/i.test(m)) return '手机内存不够，处理不了这张图。可以换一张小一点的截图再试。';
   return '这张没能处理：' + m.slice(0, 80);
@@ -393,9 +412,9 @@ function buildDetail(r) {
   const wrap = h('div', { class: 'detail-body' });
   outer.append(fig, wrap);
   wrap.append(h('ul', { class: 'checks' }, ...checkItems(r)));
-  if (f.notes?.length) {
-    wrap.append(h('p', { class: 'notes' }, h('b', { text: '已自动更正：' }), f.notes.map(n => n.text).join('；')));
-  }
+  const infos = (f.notes || []).filter(n => n.kind === 'info'), fixes = (f.notes || []).filter(n => n.kind !== 'info');
+  if (infos.length) wrap.append(h('p', { class: 'notes' }, h('b', { text: '提示：' }), infos.map(n => n.text).join('；')));
+  if (fixes.length) wrap.append(h('p', { class: 'notes' }, h('b', { text: '已自动更正：' }), fixes.map(n => n.text).join('；')));
   const grid = h('div', { class: 'fields' });
   for (const [key, label, cls = ''] of FIELD_DEFS) {
     const id = `f-${r.id}-${key}`;
@@ -557,7 +576,7 @@ async function doExport(kind, btn) {
     if (how === 'cancelled') return;
     if (isWeChat && how === 'downloaded') {
       // 微信不让网页下载文件，这次不算导出成功
-      notice(h('span', {}, '微信里下载不了文件。请点右上角「···」，选「在浏览器打开」，再点导出。'));
+      notice(h('span', {}, '微信里下载不了文件。请点右上角「···」，选「在浏览器打开」，再点导出。'), 'wechat');
       toast('微信里下载不了，请换到浏览器里导出', 4000);
       return;
     }
@@ -626,7 +645,7 @@ async function init() {
   state.queue.sort((a, b) => a.addedAt - b.addedAt);
   render();
   if (state.queue.length) pump();
-  if (!store.available) notice(h('span', {}, '这个浏览器不让网页在本机保存数据（可能是无痕模式），刷新或关闭页面后这一批会丢失，请处理完马上导出。'));
+  if (!store.available) notice(h('span', {}, '这个浏览器不让网页在本机保存数据（可能是无痕模式），刷新或关闭页面后这一批会丢失，请处理完马上导出。'), 'db');
 
   $('#pick').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
   $('#camera').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
@@ -662,10 +681,10 @@ async function init() {
   navigator.storage?.persist?.().catch(() => {});
   // 太旧的浏览器：截图和照片认不了（需要 WebAssembly SIMD）
   if (typeof WebAssembly !== 'object' || !WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]))) {
-    notice(h('span', {}, '这个浏览器版本太旧，截图和照片认不了（电子发票 PDF 还可以）。请更新微信或系统，或者换用手机自带的浏览器打开。'));
+    notice(h('span', {}, '这个浏览器版本太旧，截图和照片认不了（电子发票 PDF 还可以）。请更新微信或系统，或者换用手机自带的浏览器打开。'), 'simd');
   }
 
-  if (isWeChat) notice(h('span', {}, '在微信里打开时，导出的文件可能下载不了。建议点右上角「···」选「在浏览器打开」。'));
+  if (isWeChat) notice(h('span', {}, '在微信里打开时，导出的文件可能下载不了。建议点右上角「···」选「在浏览器打开」。'), 'wechat');
   if ('serviceWorker' in navigator && location.protocol === 'https:') {
     navigator.serviceWorker.register('sw.js').then(reg => {
       const tell = () => toast('有新版本已经下载好，把页面关掉再打开就会更新', 5000);

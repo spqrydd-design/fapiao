@@ -114,6 +114,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .bar i { display: block; height: 100%; width: 0; background: var(--accent); transition: width .3s; }
 .notice { border-radius: 10px; padding: 10px 12px; background: var(--warn-soft); color: var(--warn); font-size: 14px; }
 .notice .btn { margin-top: 8px; }
+.notice-line { margin: 0 0 6px; }
+.notice-line:last-of-type { margin-bottom: 0; }
 
 /* 分类统计 */
 .summary {

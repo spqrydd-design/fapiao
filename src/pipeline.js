@@ -85,7 +85,7 @@ async function ocrCanvasFull(canvas, model, qr, onStatus) {
   const lines = await ocrImage(img, model, (got, total) => onStatus?.({ phase: 'download', got, total, model }));
   const { boxes, angle } = boxesFromOcr(lines);
   const quads = lines.map(l => l.box.map(([x, y]) => [x * k, y * k]));
-  return { fields: extractFields(boxes, { source: 'ocr', qr }), quads, angle };
+  return { fields: extractFields(boxes, { source: 'ocr', qr }), quads, angle, text: boxes.map(b => b.text).join('') };
 }
 async function ocrCanvas(canvas, model, qr, onStatus) {
   return (await ocrCanvasFull(canvas, model, qr, onStatus)).fields;
@@ -146,7 +146,7 @@ async function processImage(file, { model, onStatus }) {
   }
   const rotatedByQr = qr && Math.abs(qr.angle) > 45;
   onStatus?.({ phase: 'ocr', model });
-  const { fields, quads, angle } = await ocrCanvasFull(full, model, qr, onStatus);
+  const { fields, quads, angle, text } = await ocrCanvasFull(full, model, qr, onStatus);
   // 照片（四周不是白纸、也不是看 PDF 的灰边截图）：放进 Word 前裁掉背景、摆正
   let pic = full;
   if (!rect && edgeWhiteRatio(dataOf(small)) < 0.5) {
@@ -155,7 +155,7 @@ async function processImage(file, { model, onStatus }) {
   const image = await makeImage(pic);
   const cropped = !!rect || pic !== full;
   for (const c of new Set([pic, full, small])) { c.width = 0; c.height = 0; }
-  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped, ocrLines: quads.length }];
+  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped, ocrLines: quads.length, text: text.slice(0, 2000) }];
 }
 
 /** 处理 PDF：每页取文字；扫描件（没有文字）才认字；"销货清单"之类的附页跟在前一张发票后面 */
@@ -192,7 +192,7 @@ async function processPdf(file, { model, onStatus }) {
         continue;
       }
       if ((pageText.match(/发票号码/g) || []).length >= 2) {
-        fields.notes.push({ field: 'invoice_number', text: '这一页好像有两张发票，只认出了第一张；第二张请单独截图再传' });
+        fields.notes.push({ field: 'invoice_number', kind: 'info', text: '这一页好像有两张发票，只认出了第一张；第二张请单独截图再传' });
       }
       out.push({ ...finish(fields, qr), image, source, model: source === 'ocr' ? model : null, page: pg.pageNo, pages: pg.totalPages });
     } finally {
@@ -200,45 +200,110 @@ async function processPdf(file, { model, onStatus }) {
     }
   }
   if (!out.length) throw new Error('这个 PDF 里没找到发票内容');
-  if (totalPages > MAX_PAGES) out[out.length - 1].fields.notes.push({ field: 'invoice_number', text: `这个 PDF 有 ${totalPages} 页，只处理了前 ${MAX_PAGES} 页` });
+  if (totalPages > MAX_PAGES) out[out.length - 1].fields.notes.push({ field: 'invoice_number', kind: 'info', text: `这个 PDF 有 ${totalPages} 页，只处理了前 ${MAX_PAGES} 页` });
   return out;
 }
 
+const isNetErr = e => /下载失败|fetch|network|import|Load failed|NetworkError|网络/i.test(String(e?.message || e));
+const OFD_MSG = '这是 OFD 格式的电子发票，暂时读不了。开票时一般会同时给 PDF 版，请上传 PDF 或者截图。';
+function sniffImageBytes(b) {
+  if (b[0] === 0x89 && b[1] === 0x50 && b[2] === 0x4e && b[3] === 0x47) return 'image/png';
+  if (b[0] === 0xff && b[1] === 0xd8 && b[2] === 0xff) return 'image/jpeg';
+  if (b[0] === 0x47 && b[1] === 0x49 && b[2] === 0x46) return 'image/gif';
+  if (b[0] === 0x52 && b[1] === 0x49 && b[2] === 0x46 && b[3] === 0x46 && b[8] === 0x57) return 'image/webp';
+  return null;
+}
+
 /**
- * 处理 Word：取出里面贴的图片，按先后顺序每张当截图来认。
- * 不像发票的图（logo、签名之类：没有发票号码、没有金额、也没有发票二维码）跳过。
+ * 处理 Word：取出里面的发票图片（和嵌在里面的 PDF 附件），按先后顺序每张当截图来认。
+ * 很小的图（logo、签名、印章）和没有发票特征的图跳过；跳过了哪些，在返回值的 wordSummary 里告诉界面。
  */
 async function processWord(file, { model, onStatus }) {
   onStatus?.({ phase: 'open' });
+  const bytes = new Uint8Array(await file.arrayBuffer());
+  // 扩展名写成了 Word，其实是 PDF / 图片
+  if (String.fromCharCode(...bytes.slice(0, 5)) === '%PDF-') return processPdf(new File([bytes], (file.name || 'x').replace(/\.\w+$/, '') + '.pdf', { type: 'application/pdf' }), { model, onStatus });
+  const imgType = sniffImageBytes(bytes);
+  if (imgType) return processImage(new File([bytes], file.name || 'x', { type: imgType }), { model, onStatus });
   const { docxImages } = await import('./docxin.js');
-  const { images, skipped, hasText } = docxImages(new Uint8Array(await file.arrayBuffer()));
-  if (!images.length) {
-    if (skipped.length) throw new Error(`这个 Word 里的 ${skipped.length} 张图片都打不开（${skipped[0].reason}）。请把发票截图后再上传。`);
-    throw new Error(hasText ? '这个 Word 里没有图片，发票是文字形式的。请把发票截图后再上传。' : '这个 Word 里没有找到发票图片。');
+  const { images, skipped, hasText, attachments } = docxImages(bytes);
+  const out = [], notInvoice = [], failed = [];
+  let n = 0;
+  const total = images.length + attachments.length;
+  // 嵌在 Word 里的 PDF 附件
+  for (const [k, att] of attachments.entries()) {
+    n++;
+    onStatus?.({ phase: 'word', page: n, pages: total });
+    try {
+      const recs = await processPdf(new File([att.data], att.name, { type: 'application/pdf' }), { model, onStatus });
+      for (const r of recs) out.push({ ...r, pageLabel: `里的 PDF 附件${attachments.length > 1 ? ` ${k + 1}` : ''}${r.pages > 1 ? ` 第${r.page}页` : ''}` });
+    } catch (e) {
+      if (isNetErr(e)) throw e;
+      failed.push({ label: `PDF 附件${attachments.length > 1 ? ` ${k + 1}` : ''}`, err: e });
+    }
   }
-  const out = [];
-  let notInvoice = 0;
   for (let i = 0; i < images.length; i++) {
-    onStatus?.({ phase: 'word', page: i + 1, pages: images.length });
+    n++;
+    onStatus?.({ phase: 'word', page: n, pages: total });
     const img = images[i];
-    const blob = new File([img.data], img.name, { type: img.type });
+    let blob = new File([img.data], img.name, { type: img.type });
+    let bmp;
+    try { bmp = await decodeImage(blob); } catch (e) { failed.push({ label: `第 ${i + 1} 张图`, err: e }); continue; }
+    const W = bmp.width || bmp.naturalWidth, H = bmp.height || bmp.naturalHeight;
+    // 太小的图：logo、签名、印章，不是发票
+    if (Math.max(W, H) < 400) { bmp.close?.(); notInvoice.push(i + 1); continue; }
+    // 在 Word 里裁剪过的图：按裁剪后的范围认
+    if (img.crop) {
+      const [l, t, r, b] = img.crop.map(v => Math.max(0, Math.min(1, v || 0)));
+      const sw = W * (1 - l - r), sh = H * (1 - t - b);
+      if (sw >= 20 && sh >= 20) {
+        const c = scaled(bmp, W * l, H * t, sw, sh, 4000);
+        blob = new File([await toBlob(c, 0.92)], img.name.replace(/\.\w+$/, '') + '.jpg', { type: 'image/jpeg' });
+        c.width = 0; c.height = 0;
+      }
+    }
+    bmp.close?.();
     let recs;
     try { recs = await processImage(blob, { model, onStatus }); }
-    catch { notInvoice++; continue; }
+    catch (e) {
+      if (isNetErr(e)) throw e;              // 网络问题：整份文件报错，可以点"重试"
+      failed.push({ label: `第 ${i + 1} 张图`, err: e });
+      continue;
+    }
     for (const r of recs) {
       const f = r.fields;
-      // 像发票：认出了号码/金额/二维码/明细/标题；或者图上文字很多（可能是模糊的发票，留着让人核对）。
-      // 几乎没字的图（logo、签名、印章）才跳过
-      const looksLikeInvoice = f.invoice_number || f.total || r.qr || (f.items && f.items.length) || /发票|客票|行程单/.test(f.title || '') || (r.ocrLines || 0) >= 15;
-      if (!looksLikeInvoice) { notInvoice++; continue; }
+      // 销货清单截图：挂到前一张发票后面（和 PDF 一样）
+      const isList = /清单/.test((r.text || '').slice(0, 200)) && !/价税合计/.test(r.text || '');
+      if (out.length && isList) {
+        const prev = out[out.length - 1];
+        prev.extraImages = [...(prev.extraImages || []), r.image];
+        const items = (f.items || []).filter(it => !/章|小计|合计|总计/.test(it.name || ''));
+        if (items.length && /详见|清单/.test((prev.fields.items || []).map(x => x.name).join(''))) {
+          prev.fields.items = items;
+          Object.assign(prev, finish(prev.fields, prev.qr));
+        }
+        continue;
+      }
+      // 要有发票的特征才算：号码、二维码、发票标题，或者"金额 + 税号/大写/发票代码"
+      const evidence = f.invoice_number || r.qr || /发票|客票/.test(f.title || '')
+        || (f.total && (f.seller_tax_id || f.buyer_tax_id || f.total_in_words || f.invoice_code));
+      if (!evidence) { notInvoice.push(i + 1); continue; }
       out.push({ ...r, page: i + 1, pages: images.length, pageLabel: `第 ${i + 1} 张图` });
     }
   }
-  if (!out.length) throw new Error(`这个 Word 里的 ${images.length} 张图片都不像发票。如果确实是发票，请截图后再上传。`);
-  const notes = [];
-  if (notInvoice) notes.push(`这个 Word 里还有 ${notInvoice} 张图片不像发票（比如 logo、签名），已经跳过`);
-  if (skipped.length) notes.push(`另有 ${skipped.length} 张图片打不开（${skipped[0].reason}），已经跳过`);
-  for (const t of notes) out[0].fields.notes.push({ field: 'invoice_number', text: t });
+  if (!out.length) {
+    if (failed.length) throw failed[0].err;
+    if (!images.length && !attachments.length) {
+      if (skipped.length) throw new Error(`这个 Word 里的 ${skipped.length} 张图片都打不开（${skipped[0].reason}）。请把发票截图后再上传。`);
+      throw new Error(hasText ? '这个 Word 里没有图片，发票是文字形式的。请把发票截图后再上传。' : '这个 Word 里没有找到发票图片。');
+    }
+    throw new Error(`这个 Word 里的 ${images.length} 张图片都不像发票。如果确实是发票，请截图后再上传。`);
+  }
+  out.wordSummary = {
+    found: out.length, notInvoice,
+    failed: failed.map(x => ({ label: x.label, reason: String(x.err?.message || x.err).slice(0, 40) })),
+    unreadable: skipped,
+  };
   return out;
 }
 
@@ -256,6 +321,7 @@ async function sniffKind(file) {
 
 export async function processFile(file, opts = {}) {
   const o = { model: 'tiny', ...opts };
+  if (/\.ofd$/i.test(file.name || '')) throw new Error(OFD_MSG);
   if (isPdf(file)) return processPdf(file, o);
   if (isWord(file)) return processWord(file, o);
   if (isImage(file)) return processImage(file, o);
