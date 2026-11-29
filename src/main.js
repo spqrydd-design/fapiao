@@ -8,8 +8,9 @@ import { exportOrder, markDuplicates } from './order.js';
 import * as store from './store.js';
 
 const $ = s => document.querySelector(s);
-const state = { records: [], queue: [], busy: false, dirtySinceExport: false };
+const state = { records: [], queue: [], busy: false, dirtySinceExport: false, filter: 'all' };
 const urls = new Map();            // 记录 id → 缩略图地址
+const fullUrls = new Map();        // 记录 id → 大图地址（展开核对时用）
 const cardEls = new Map();         // 记录 id → 卡片元素
 let saveTimer = null;
 
@@ -52,7 +53,16 @@ function thumbUrl(r) {
   urls.set(r.id, u);
   return u;
 }
-function dropUrl(id) { const u = urls.get(id); if (u) URL.revokeObjectURL(u); urls.delete(id); }
+function dropUrl(id) {
+  const u = urls.get(id); if (u) URL.revokeObjectURL(u); urls.delete(id);
+  for (const f of fullUrls.get(id) || []) URL.revokeObjectURL(f);
+  fullUrls.delete(id);
+}
+function fullUrlsOf(r) {
+  if (!fullUrls.has(r.id)) fullUrls.set(r.id, [r.image, ...(r.extraImages || [])].filter(x => x?.blob).map(x => URL.createObjectURL(x.blob)));
+  return fullUrls.get(r.id);
+}
+const needsLook = r => r.status !== 'done' || verdict(r).level === 'warn' || !!r.duplicateOf;
 
 // ---------- 保存 ----------
 function persist(r) {
@@ -104,7 +114,8 @@ async function pump() {
           onStatus: s => {
             if (s.phase === 'download') {
               const mb = x => (x / 1e6).toFixed(1);
-              showProgress(`第一次使用，正在下载认字模型 ${mb(s.got)} / ${mb(s.total)} MB（只下载一次）`, s.total ? s.got / s.total : null);
+              showProgress(s.total ? `第一次使用，正在下载认字模型 ${mb(s.got)} / ${mb(s.total)} MB（只下载一次）`
+                : `第一次使用，正在下载认字模型，已下载 ${mb(s.got)} MB（只下载一次）`, s.total ? s.got / s.total : null);
             } else if (s.phase === 'pdf') showProgress(`${label()}（第 ${s.page}/${s.pages} 页）`, null);
             else if (s.phase === 'ocr') showProgress(`${label()}（认字中）`, null);
           },
@@ -198,14 +209,24 @@ function renderSummary() {
 function renderList() {
   const box = $('#list');
   const pending = state.records.filter(r => r.status !== 'done');
-  const ordered = exportOrder(done());
+  const allDone = exportOrder(done());
+  markDuplicates(allDone);
+  const warnCount = state.records.filter(needsLook).length;
+  $('#list-head').hidden = !state.records.length;
+  $('#list-title').textContent = `这一批的发票 · ${state.records.length} 张`;
+  $('#f-warn').textContent = warnCount ? `只看要核对的（${warnCount}）` : '只看要核对的';
+  for (const [id, on] of [['#f-all', state.filter === 'all'], ['#f-warn', state.filter === 'warn']]) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', String(on)); }
+  const ordered = allDone;
+  const seqOf = new Map(ordered.map((r, i) => [r.id, i + 1]));
   const nodes = [];
   for (const r of pending) nodes.push(card(r));
-  let lastCat = null, seq = 0;
+  let lastCat = null;
   const catTotals = new Map();
   for (const r of ordered) { const t = catTotals.get(r.category) || 0; catTotals.set(r.category, t + (toCents(r.fields.total) || 0)); }
-  for (const r of ordered) {
-    seq++;
+  const shown = state.filter === 'warn' ? ordered.filter(needsLook) : ordered;
+  if (state.filter === 'warn' && !shown.length && !pending.length && ordered.length) nodes.push(h('p', { class: 'empty-filter', text: '都核对好了，没有需要看的。' }));
+  for (const r of shown) {
+    const seq = seqOf.get(r.id);
     if (r.category !== lastCat) {
       lastCat = r.category;
       nodes.push(h('h3', { class: 'group-title' }, h('span', { text: r.category }), h('span', { class: 'num', text: '¥' + fmtMoney(catTotals.get(r.category)) })));
@@ -316,7 +337,13 @@ const ITEM_DEFS = [['name', '项目名称'], ['spec', '规格型号'], ['unit', 
 
 function buildDetail(r) {
   const f = r.fields;
-  const wrap = h('div', { class: 'detail' });
+  const outer = h('div', { class: 'detail' });
+  const fig = h('figure', { class: 'detail-img' },
+    ...fullUrlsOf(r).map(u => h('button', { type: 'button', 'aria-label': '放大看原图', onclick: () => openViewer(r) }, h('img', { src: u, alt: '发票原图' }))),
+    h('figcaption', { text: '点图片可以放大' }));
+  fig.style.margin = '0';
+  const wrap = h('div', { class: 'detail-body' });
+  outer.append(fig, wrap);
   wrap.append(h('ul', { class: 'checks' }, ...checkItems(r)));
   if (f.notes?.length) {
     wrap.append(h('p', { class: 'notes' }, h('b', { text: '已自动更正：' }), f.notes.map(n => n.text).join('；')));
@@ -348,7 +375,7 @@ function buildDetail(r) {
     upgrade.addEventListener('click', () => upgradeOcr(r, upgrade));
     actions.append(upgrade);
   }
-  actions.append(h('button', { type: 'button', class: 'btn small', text: '看原图', onclick: () => openViewer(r) }));
+  actions.append(h('button', { type: 'button', class: 'btn small see-original', text: '看原图', onclick: () => openViewer(r) }));
   actions.append(h('button', { type: 'button', class: 'btn small ghost', text: '删除这张', onclick: () => removeRecord(r) }));
   wrap.append(actions);
 
@@ -372,7 +399,7 @@ function buildDetail(r) {
     renderSummary();
   });
   wrap.addEventListener('change', () => { r.v++; cardEls.get(r.id).dataset.v = String(r.v); render(); });
-  return wrap;
+  return outer;
 }
 
 async function upgradeOcr(r, btn) {
@@ -386,7 +413,7 @@ async function upgradeOcr(r, btn) {
   btn.textContent = '正在用高精度模式识别…';
   try {
     const res = await reOcr(r, 'small', s => {
-      if (s.phase === 'download') btn.textContent = `正在下载高精度模型 ${(s.got / 1e6).toFixed(1)} / ${(s.total / 1e6).toFixed(1)} MB`;
+      if (s.phase === 'download') btn.textContent = s.total ? `正在下载高精度模型 ${(s.got / 1e6).toFixed(1)} / ${(s.total / 1e6).toFixed(1)} MB` : `正在下载高精度模型，已下载 ${(s.got / 1e6).toFixed(1)} MB`;
     });
     const before = r.checks.filter(c => c.ok === false).length + (r.fields.uncertain || []).length;
     pickBetter(r, res);
@@ -526,6 +553,8 @@ async function init() {
   $('#btn-xlsx').addEventListener('click', e => doExport('xlsx', e.currentTarget));
   $('#btn-docx').addEventListener('click', e => doExport('docx', e.currentTarget));
   $('#btn-new').addEventListener('click', askNewBatch);
+  $('#f-all').addEventListener('click', () => { state.filter = 'all'; renderList(); });
+  $('#f-warn').addEventListener('click', () => { state.filter = 'warn'; renderList(); });
   $('#confirm-yes').addEventListener('click', newBatch);
   $('#confirm-no').addEventListener('click', () => { $('#confirm').hidden = true; });
   $('#viewer-close').addEventListener('click', closeViewer);

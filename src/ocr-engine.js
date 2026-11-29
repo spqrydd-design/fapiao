@@ -6,7 +6,7 @@ ort.env.wasm.wasmPaths = new URL('../vendor/ort/', import.meta.url).href;
 ort.env.wasm.numThreads = (globalThis.crossOriginIsolated && navigator.hardwareConcurrency > 2) ? Math.min(4, navigator.hardwareConcurrency - 1) : 1;
 
 export const MODELS = {
-  tiny: { label: '标准', files: ['det.onnx', 'rec.onnx', 'dict.txt'], approxMB: 6 },
+  tiny: { label: '标准', files: ['det.onnx', 'rec.onnx', 'dict.txt'], approxMB: 6.3 },
   small: { label: '高精度', files: ['det.onnx', 'rec.onnx', 'dict.txt'], approxMB: 31 },
 };
 const CACHE = 'fapiao-models-v1';
@@ -22,7 +22,8 @@ async function fetchCached(url, onProgress) {
   }
   const res = await fetch(url);
   if (!res.ok) throw new Error(`下载失败（${res.status}）`);
-  const total = Number(res.headers.get('content-length')) || 0;
+  // 服务器压缩传输时 content-length 是压缩后的大小，和解压后的字节数对不上，就不用它
+  const total = res.headers.get('content-encoding') ? 0 : (Number(res.headers.get('content-length')) || 0);
   let buf;
   if (res.body && res.body.getReader) {
     const reader = res.body.getReader();
@@ -59,8 +60,13 @@ export async function getEngine(model = 'tiny', onProgress) {
     const base = new URL(`../models/${model}/`, import.meta.url).href;
     const files = MODELS[model].files;
     const done = new Array(files.length).fill(0), totals = new Array(files.length).fill(0);
-    const report = () => onProgress?.(done.reduce((a, b) => a + b, 0), totals.reduce((a, b) => a + b, 0) || MODELS[model].approxMB * 1e6);
-    const bufs = await Promise.all(files.map((f, i) => fetchCached(base + f, (g, t) => { done[i] = g; totals[i] = t || g; report(); })));
+    // 总大小未知（压缩传输）时用模型的大概大小；已下载超过它时只报已下载多少
+    const report = () => {
+      const got = done.reduce((a, b) => a + b, 0);
+      const known = totals.every(t => t > 0) ? totals.reduce((a, b) => a + b, 0) : MODELS[model].approxMB * 1e6;
+      onProgress?.(got, got <= known ? known : 0);
+    };
+    const bufs = await Promise.all(files.map((f, i) => fetchCached(base + f, (g, t) => { done[i] = g; totals[i] = t; report(); })));
     const dict = new TextDecoder().decode(bufs[2]);
     return esearch.init({
       ort,
