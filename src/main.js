@@ -1,0 +1,549 @@
+// 页面逻辑：添加文件 → 排队处理 → 显示/修改 → 导出
+import { processFile, reOcr, needsBetterOcr, isPdf, isImage } from './pipeline.js';
+import { runChecks, verdict, pruneUncertain } from './checks.js';
+import { CATEGORIES, categorize } from './categories.js';
+import { toCents, fmtMoney } from './money.js';
+import { modelCached } from './ocr.js';
+import { exportOrder, markDuplicates } from './order.js';
+import * as store from './store.js';
+
+const $ = s => document.querySelector(s);
+const state = { records: [], queue: [], busy: false, dirtySinceExport: false };
+const urls = new Map();            // 记录 id → 缩略图地址
+const cardEls = new Map();         // 记录 id → 卡片元素
+let saveTimer = null;
+
+// ---------- 小工具 ----------
+function h(tag, props = {}, ...kids) {
+  const el = document.createElement(tag);
+  for (const [k, v] of Object.entries(props || {})) {
+    if (v == null || v === false) continue;
+    if (k === 'class') el.className = v;
+    else if (k === 'text') el.textContent = v;
+    else if (k === 'value') el.value = v;
+    else if (k === 'dataset') Object.assign(el.dataset, v);
+    else if (k.startsWith('on')) el.addEventListener(k.slice(2), v);
+    else if (k in el && typeof v !== 'string') el[k] = v;
+    else el.setAttribute(k, v === true ? '' : v);
+  }
+  for (const kid of kids.flat()) if (kid != null && kid !== false) el.append(kid instanceof Node ? kid : document.createTextNode(String(kid)));
+  return el;
+}
+const uid = () => Date.now().toString(36) + Math.random().toString(36).slice(2, 8);
+const today = () => { const d = new Date(); return `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-${String(d.getDate()).padStart(2, '0')}`; };
+let toastTimer = null;
+function toast(msg, ms = 2600) {
+  const t = $('#toast'); t.textContent = msg; t.hidden = false;
+  clearTimeout(toastTimer); toastTimer = setTimeout(() => { t.hidden = true; }, ms);
+}
+function notice(html) {
+  const n = $('#notice');
+  n.replaceChildren(...(html ? [html] : []));
+  n.hidden = !html;
+}
+const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
+const isMobile = matchMedia('(hover: none) and (pointer: coarse)').matches;
+const done = () => state.records.filter(r => r.status === 'done');
+function thumbUrl(r) {
+  if (urls.has(r.id)) return urls.get(r.id);
+  const blob = r.image?.thumb || r.image?.blob;
+  if (!blob) return '';
+  const u = URL.createObjectURL(blob);
+  urls.set(r.id, u);
+  return u;
+}
+function dropUrl(id) { const u = urls.get(id); if (u) URL.revokeObjectURL(u); urls.delete(id); }
+
+// ---------- 保存 ----------
+function persist(r) {
+  if (r.status !== 'done' && r.status !== 'error') return;
+  const { file, ...rest } = r;
+  store.put(rest);
+}
+function persistSoon(r) {
+  clearTimeout(saveTimer);
+  saveTimer = setTimeout(() => persist(r), 400);
+}
+
+// ---------- 添加文件 ----------
+function addFiles(list) {
+  const files = [...(list || [])].filter(Boolean);
+  if (!files.length) return;
+  let skipped = 0;
+  for (const f of files) {
+    if (!isPdf(f) && !isImage(f)) { skipped++; continue; }
+    const key = `${f.name}|${f.size}|${f.lastModified}`;
+    if (f.name && state.records.some(r => r.fileKey === key)) { skipped++; continue; }
+    const r = { id: uid(), fileKey: key, fileName: f.name || `粘贴的截图 ${new Date().toLocaleTimeString()}`, file: f, status: 'queued', addedAt: Date.now() + state.queue.length, v: 1 };
+    state.records.push(r);
+    state.queue.push(r);
+  }
+  if (skipped) toast(`有 ${skipped} 个文件跳过了（不是图片/PDF，或已经加过）`);
+  state.dirtySinceExport = true;
+  render();
+  pump();
+}
+
+async function pump() {
+  if (state.busy) return;
+  state.busy = true;
+  const total = () => state.records.filter(r => r.status === 'queued' || r.status === 'working').length;
+  let n = 0;
+  try {
+    while (state.queue.length) {
+      const r = state.queue.shift();
+      if (!state.records.includes(r)) continue;
+      n++;
+      r.status = 'working'; r.v++;
+      renderList();
+      const label = () => `正在处理 ${n}/${n + total() - 1}：${r.fileName}`;
+      showProgress(label(), null);
+      try {
+        const results = await processFile(r.file, {
+          model: 'tiny',
+          onStatus: s => {
+            if (s.phase === 'download') {
+              const mb = x => (x / 1e6).toFixed(1);
+              showProgress(`第一次使用，正在下载认字模型 ${mb(s.got)} / ${mb(s.total)} MB（只下载一次）`, s.total ? s.got / s.total : null);
+            } else if (s.phase === 'pdf') showProgress(`${label()}（第 ${s.page}/${s.pages} 页）`, null);
+            else if (s.phase === 'ocr') showProgress(`${label()}（认字中）`, null);
+          },
+        });
+        // 已经下载过高精度模型：标准模式没对上的，自动用高精度再认一次
+        for (const res of results) {
+          if (needsBetterOcr(res) && await modelCached('small').catch(() => false)) {
+            showProgress(`${label()}（用高精度模式复核）`, null);
+            try { pickBetter(res, await reOcr(res, 'small')); } catch { /* 保留原结果 */ }
+          }
+        }
+        const idx = state.records.indexOf(r);
+        if (idx < 0) continue;            // 处理中被删掉了
+        const made = results.map((res, i) => ({
+          ...res, id: i === 0 ? r.id : uid(), fileKey: r.fileKey, fileName: r.fileName, addedAt: r.addedAt, status: 'done', v: r.v + 1,
+        }));
+        state.records.splice(idx, 1, ...made);
+        made.forEach(persist);
+      } catch (err) {
+        console.error(err);
+        r.status = 'error'; r.error = friendly(err); r.v++;
+        persist(r);
+      }
+      delete r.file;
+      render();
+    }
+  } finally {
+    state.busy = false;
+    hideProgress();
+    render();
+  }
+}
+
+function pickBetter(target, cand) {
+  const score = x => x.checks.filter(c => c.ok === false).length + (x.fields.uncertain || []).length;
+  if (score(cand) <= score(target)) Object.assign(target, cand);
+}
+
+function friendly(err) {
+  const m = String(err?.message || err || '');
+  if (/HEIC|打不开|PDF|只支持|没找到/.test(m)) return m;
+  if (/下载失败|fetch|network|Failed to fetch/i.test(m)) return '认字模型下载失败，请检查网络后点"重新识别"。';
+  if (/memory|内存|allocation/i.test(m)) return '手机内存不够，处理不了这张图。可以换一张小一点的截图再试。';
+  return '这张没能处理：' + m.slice(0, 80);
+}
+
+function showProgress(text, frac) {
+  $('#progress').hidden = false;
+  $('#progress-text').textContent = text;
+  $('#progress-bar').style.width = frac == null ? '35%' : `${Math.round(frac * 100)}%`;
+}
+function hideProgress() { $('#progress').hidden = true; }
+
+// ---------- 显示 ----------
+function render() {
+  renderSummary();
+  renderList();
+  const any = state.records.length > 0;
+  $('#empty').hidden = any;
+  const ok = done().length > 0;
+  $('#btn-xlsx').disabled = !ok;
+  $('#btn-docx').disabled = !ok;
+  $('#btn-new').disabled = !any;
+}
+
+function renderSummary() {
+  const list = exportOrder(done());
+  markDuplicates(list);
+  $('#summary').hidden = !list.length;
+  if (!list.length) return;
+  const cats = new Map();
+  let total = 0;
+  for (const r of list) {
+    const c = cats.get(r.category) || { n: 0, t: 0 };
+    c.n++; c.t += toCents(r.fields.total) || 0; total += toCents(r.fields.total) || 0;
+    cats.set(r.category, c);
+  }
+  $('#sum-total').textContent = fmtMoney(total);
+  $('#sum-count').textContent = `共 ${list.length} 张`;
+  $('#sum-cats').replaceChildren(...[...cats.entries()].map(([cat, c]) =>
+    h('li', {}, h('b', { text: cat }), `${c.n} 张`, h('span', { class: 'num', text: '¥' + fmtMoney(c.t) }))));
+  const warn = list.filter(r => verdict(r).level === 'warn').length;
+  const dup = list.filter(r => r.duplicateOf).length;
+  const parts = [];
+  if (warn) parts.push(`${warn} 张需要看一眼（标黄）`);
+  if (dup) parts.push(`${dup} 张发票号码重复，可能传了两次`);
+  $('#sum-attention').hidden = !parts.length;
+  $('#sum-attention').textContent = parts.join('；');
+}
+
+function renderList() {
+  const box = $('#list');
+  const pending = state.records.filter(r => r.status !== 'done');
+  const ordered = exportOrder(done());
+  const nodes = [];
+  for (const r of pending) nodes.push(card(r));
+  let lastCat = null, seq = 0;
+  const catTotals = new Map();
+  for (const r of ordered) { const t = catTotals.get(r.category) || 0; catTotals.set(r.category, t + (toCents(r.fields.total) || 0)); }
+  for (const r of ordered) {
+    seq++;
+    if (r.category !== lastCat) {
+      lastCat = r.category;
+      nodes.push(h('h3', { class: 'group-title' }, h('span', { text: r.category }), h('span', { class: 'num', text: '¥' + fmtMoney(catTotals.get(r.category)) })));
+    }
+    const el = card(r);
+    el.querySelector('.seq').textContent = `第 ${seq} 张`;
+    nodes.push(el);
+  }
+  // 保留已有卡片元素（展开状态、正在输入的内容不丢）
+  box.replaceChildren(...nodes);
+  for (const id of [...cardEls.keys()]) if (!state.records.some(r => r.id === id)) { cardEls.delete(id); dropUrl(id); }
+}
+
+function card(r) {
+  const old = cardEls.get(r.id);
+  if (old && old.dataset.v === String(r.v)) { refreshHead(r, old); return old; }
+  const wasOpen = old?.querySelector('details')?.open;
+  const el = buildCard(r);
+  if (wasOpen) { const d = el.querySelector('details'); if (d) d.open = true; }
+  cardEls.set(r.id, el);
+  return el;
+}
+
+function buildCard(r) {
+  const el = h('article', { class: 'card', dataset: { id: r.id, v: String(r.v) } });
+  if (r.status !== 'done') {
+    const working = r.status === 'working', queued = r.status === 'queued';
+    el.append(
+      h('div', { class: 'card-main' },
+        h('div', { class: 'thumb', 'aria-hidden': 'true' }),
+        h('div', { class: 'facts' },
+          h('div', { class: 'line1' }, h('span', { class: `pill ${r.status === 'error' ? 'bad' : 'busy'}`, text: working ? '处理中' : queued ? '排队中' : '没处理成' })),
+          h('div', { class: 'seller', text: r.fileName }))),
+      h('div', { class: `state ${r.status === 'error' ? 'err' : ''}` },
+        working ? h('span', { class: 'spin', 'aria-hidden': 'true' }) : null,
+        h('span', { text: r.status === 'error' ? r.error : working ? '正在识别…' : '等前面的处理完' }),
+        r.status === 'error' ? h('button', { type: 'button', class: 'btn small', text: '删除', onclick: () => removeRecord(r) }) : null),
+    );
+    return el;
+  }
+  const f = r.fields;
+  el.append(
+    h('div', { class: 'card-main' },
+      h('button', { type: 'button', class: 'thumb', 'aria-label': '看原图', onclick: () => openViewer(r) }, h('img', { src: thumbUrl(r), alt: '' })),
+      h('div', { class: 'facts' },
+        h('div', { class: 'line1' },
+          catSelect(r),
+          h('span', { class: 'pill-slot' }),
+          h('div', { class: 'amount num' })),
+        h('div', { class: 'seller' }),
+        h('div', { class: 'meta' }, h('span', { class: 'seq' }), h('span', { class: 'info' })))),
+  );
+  const det = h('details', { class: 'more' }, h('summary', { text: '对照原图核对、修改' }));
+  det.addEventListener('toggle', () => { if (det.open && !det.dataset.built) { det.append(buildDetail(r)); det.dataset.built = '1'; } }, { once: false });
+  el.append(det);
+  refreshHead(r, el);
+  return el;
+}
+
+function catSelect(r) {
+  const opts = [...new Set([...CATEGORIES, r.category])];
+  const sel = h('select', { class: 'cat', 'aria-label': '类别' }, ...opts.map(c => h('option', { value: c, text: c, selected: c === r.category })));
+  sel.addEventListener('change', () => {
+    r.category = sel.value; r.categoryManual = true; r.v++;
+    persistSoon(r); state.dirtySinceExport = true;
+    render();
+    requestAnimationFrame(() => cardEls.get(r.id)?.scrollIntoView({ block: 'nearest' }));
+  });
+  return sel;
+}
+
+function refreshHead(r, el) {
+  if (r.status !== 'done') return;
+  const f = r.fields;
+  const v = verdict(r);
+  const slot = el.querySelector('.pill-slot');
+  if (slot) {
+    slot.replaceChildren(h('span', { class: `pill ${v.level}`, text: v.text }));
+    if (r.duplicateOf) slot.append(' ', h('span', { class: 'pill dup', text: `与第 ${r.duplicateOf} 张重复` }));
+  }
+  const seller = el.querySelector('.seller');
+  if (seller) seller.textContent = f.seller_name || f.title || r.fileName;
+  const info = el.querySelector('.info');
+  if (info) info.textContent = [f.issue_date, f.invoice_number].filter(Boolean).join(' · ') || '日期、号码没认出来';
+  const amt = el.querySelector('.amount');
+  if (amt) {
+    const t = toCents(f.total);
+    amt.classList.toggle('missing', t == null);
+    amt.textContent = t == null ? '金额待填' : fmtMoney(t);
+  }
+  const ul = el.querySelector('.checks');
+  if (ul) ul.replaceChildren(...checkItems(r));
+}
+
+function checkItems(r) {
+  const items = (r.checks || []).map(c => h('li', { class: c.ok === true ? 'ok' : c.ok === false ? 'bad' : '', text: c.text }));
+  if (!items.length) items.push(h('li', { text: '这张票据没有能自动核对的数字，请对照原图看一眼' }));
+  return items;
+}
+
+const FIELD_DEFS = [
+  ['title', '票据类型', 'wide'], ['issue_date', '开票日期'], ['invoice_number', '发票号码', 'mono'], ['invoice_code', '发票代码', 'mono'],
+  ['seller_name', '销售方', 'wide'], ['seller_tax_id', '销售方税号', 'mono'], ['buyer_name', '购买方', 'wide'], ['buyer_tax_id', '购买方税号', 'mono'],
+  ['amount_excl_tax', '金额（不含税）', 'mono'], ['tax_amount', '税额', 'mono'], ['total', '价税合计', 'mono'], ['total_in_words', '大写金额', 'wide'],
+  ['check_code', '校验码', 'mono'], ['remarks', '备注', 'wide area'],
+];
+const ITEM_DEFS = [['name', '项目名称'], ['spec', '规格型号'], ['unit', '单位'], ['quantity', '数量', 'n'], ['unit_price', '单价', 'n'], ['amount', '金额', 'n'], ['tax_rate', '税率', 'n'], ['tax', '税额', 'n']];
+
+function buildDetail(r) {
+  const f = r.fields;
+  const wrap = h('div', { class: 'detail' });
+  wrap.append(h('ul', { class: 'checks' }, ...checkItems(r)));
+  if (f.notes?.length) {
+    wrap.append(h('p', { class: 'notes' }, h('b', { text: '已自动更正：' }), f.notes.map(n => n.text).join('；')));
+  }
+  const grid = h('div', { class: 'fields' });
+  for (const [key, label, cls = ''] of FIELD_DEFS) {
+    const id = `f-${r.id}-${key}`;
+    const unsure = (f.uncertain || []).includes(key);
+    const input = cls.includes('area')
+      ? h('textarea', { id, rows: 2, dataset: { key }, value: f[key] ?? '' })
+      : h('input', { id, type: 'text', dataset: { key }, value: f[key] ?? '', autocomplete: 'off', spellcheck: 'false', inputMode: /amount|tax_amount|total$/.test(key) ? 'decimal' : undefined });
+    grid.append(h('div', { class: `field ${cls} ${unsure ? 'unsure' : ''}` },
+      h('label', { for: id, text: label }), input, unsure ? h('span', { class: 'tip', text: '看不太清，请对照原图' }) : null));
+  }
+  wrap.append(grid);
+  if (f.items?.length) {
+    const table = h('table', { class: 'items' },
+      h('thead', {}, h('tr', {}, ...ITEM_DEFS.map(([, l]) => h('th', { text: l })))),
+      h('tbody', {}, ...f.items.map((it, i) => h('tr', {}, ...ITEM_DEFS.map(([k, l, cls]) => {
+        const unsure = (f.uncertain || []).includes(`items.${i}`);
+        return h('td', { class: `${cls || ''} ${unsure ? 'unsure' : ''}` },
+          h('input', { type: 'text', 'aria-label': `第 ${i + 1} 行${l}`, id: `f-${r.id}-items-${i}-${k}`, dataset: { key: `items.${i}.${k}` }, value: it[k] ?? '', autocomplete: 'off', spellcheck: 'false' }));
+      })))));
+    wrap.append(h('div', { class: 'items-wrap' }, table));
+  }
+  const actions = h('div', { class: 'card-actions' });
+  if (r.source === 'ocr' && r.model !== 'small') {
+    const upgrade = h('button', { type: 'button', class: 'btn small', text: '用高精度模式再认一次' });
+    upgrade.addEventListener('click', () => upgradeOcr(r, upgrade));
+    actions.append(upgrade);
+  }
+  actions.append(h('button', { type: 'button', class: 'btn small', text: '看原图', onclick: () => openViewer(r) }));
+  actions.append(h('button', { type: 'button', class: 'btn small ghost', text: '删除这张', onclick: () => removeRecord(r) }));
+  wrap.append(actions);
+
+  // 修改字段：输入时更新核对结果，离开输入框时再重新排序
+  wrap.addEventListener('input', e => {
+    const key = e.target?.dataset?.key;
+    if (!key) return;
+    const val = e.target.value.trim();
+    const m = /^items\.(\d+)\.(\w+)$/.exec(key);
+    if (m) f.items[+m[1]][m[2]] = val;
+    else f[key] = val || null;
+    f.uncertain = (f.uncertain || []).filter(u => u !== key && !(m && u === `items.${m[1]}`));
+    e.target.closest('.field, td')?.classList.remove('unsure');
+    e.target.closest('.field')?.querySelector('.tip')?.remove();
+    pruneUncertain(f, r.qr);
+    r.checks = runChecks(f, { qr: r.qr });
+    if (!r.categoryManual) r.category = categorize(f);
+    state.dirtySinceExport = true;
+    persistSoon(r);
+    refreshHead(r, cardEls.get(r.id));
+    renderSummary();
+  });
+  wrap.addEventListener('change', () => { r.v++; cardEls.get(r.id).dataset.v = String(r.v); render(); });
+  return wrap;
+}
+
+async function upgradeOcr(r, btn) {
+  const cached = await modelCached('small').catch(() => false);
+  if (!cached && !btn.dataset.confirmed) {
+    btn.dataset.confirmed = '1';
+    btn.textContent = '要下载约 31 MB（建议连 Wi-Fi），再点一次开始';
+    return;
+  }
+  btn.disabled = true;
+  btn.textContent = '正在用高精度模式识别…';
+  try {
+    const res = await reOcr(r, 'small', s => {
+      if (s.phase === 'download') btn.textContent = `正在下载高精度模型 ${(s.got / 1e6).toFixed(1)} / ${(s.total / 1e6).toFixed(1)} MB`;
+    });
+    const before = r.checks.filter(c => c.ok === false).length + (r.fields.uncertain || []).length;
+    pickBetter(r, res);
+    r.model = 'small';
+    if (!r.categoryManual) r.category = categorize(r.fields);
+    const after = r.checks.filter(c => c.ok === false).length + (r.fields.uncertain || []).length;
+    r.v++;
+    persist(r);
+    render();
+    toast(after < before ? '高精度模式认得更好，已经换成新的结果' : '高精度模式的结果没有更好，保留原来的');
+  } catch (e) {
+    btn.disabled = false;
+    btn.textContent = '用高精度模式再认一次';
+    toast(friendly(e));
+  }
+}
+
+function removeRecord(r) {
+  state.records = state.records.filter(x => x !== r);
+  state.queue = state.queue.filter(x => x !== r);
+  store.remove(r.id);
+  state.dirtySinceExport = true;
+  render();
+  toast('已删除');
+}
+
+function openViewer(r) {
+  const body = $('#viewer-body');
+  const imgs = [r.image, ...(r.extraImages || [])].filter(x => x?.blob);
+  const made = imgs.map(x => URL.createObjectURL(x.blob));
+  body.replaceChildren(...made.map(u => h('img', { src: u, alt: '发票原图' })));
+  $('#viewer').hidden = false;
+  $('#viewer').dataset.urls = JSON.stringify(made);
+  $('#viewer-close').focus();
+}
+function closeViewer() {
+  const v = $('#viewer');
+  for (const u of JSON.parse(v.dataset.urls || '[]')) URL.revokeObjectURL(u);
+  v.dataset.urls = '[]';
+  v.hidden = true;
+  $('#viewer-body').replaceChildren();
+}
+
+// ---------- 导出 ----------
+const MIME = {
+  xlsx: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  docx: 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+};
+function safeName(s) { return String(s || '').replace(/[\\/:*?"<>|]/g, '_').trim() || today(); }
+
+async function saveFile(bytes, filename, ext) {
+  const blob = new Blob([bytes], { type: MIME[ext] });
+  const file = typeof File === 'function' ? new File([blob], filename, { type: MIME[ext] }) : null;
+  // 手机上优先弹出"分享"，可以直接发到微信、存到文件
+  if (isMobile && file && navigator.canShare?.({ files: [file] })) {
+    try { await navigator.share({ files: [file], title: filename }); return 'shared'; }
+    catch (e) { if (e?.name === 'AbortError') return 'cancelled'; }
+  }
+  const a = h('a', { href: URL.createObjectURL(blob), download: filename });
+  document.body.append(a); a.click();
+  setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 8000);
+  return 'downloaded';
+}
+
+async function doExport(kind, btn) {
+  const recs = done();
+  if (!recs.length) return;
+  const name = safeName($('#batch-name').value);
+  const old = btn.textContent;
+  btn.disabled = true; btn.textContent = '正在生成…';
+  try {
+    const ex = await import('./export.js');
+    const bytes = kind === 'xlsx' ? ex.buildExcel(recs) : await ex.buildWord(recs);
+    const filename = kind === 'xlsx' ? `发票统计-${name}.xlsx` : `发票原件-${name}.docx`;
+    const how = await saveFile(bytes, filename, kind);
+    if (how !== 'cancelled') {
+      state.dirtySinceExport = false;
+      toast(how === 'shared' ? `已生成 ${filename}` : `已下载 ${filename}`);
+      if (isWeChat && how === 'downloaded') {
+        notice(h('span', {}, '微信里可能下载不了文件。请点右上角「···」，选「在浏览器打开」后再导出。'));
+      }
+    }
+  } catch (e) {
+    console.error(e);
+    toast('生成文件失败：' + String(e?.message || e).slice(0, 60));
+  } finally {
+    btn.disabled = false; btn.textContent = old;
+  }
+}
+
+function askNewBatch() {
+  const n = state.records.length;
+  $('#confirm-text').textContent = state.dirtySinceExport
+    ? `这一批的 ${n} 张还没导出过（或导出后又改过）。清空后就找不回了，确定吗？`
+    : `清空这一批的 ${n} 张，开始新的一批？已导出的文件不受影响。`;
+  $('#confirm').hidden = false;
+  $('#confirm-yes').focus();
+}
+async function newBatch() {
+  $('#confirm').hidden = true;
+  state.queue = [];
+  state.records = [];
+  for (const id of [...urls.keys()]) dropUrl(id);
+  cardEls.clear();
+  await store.clearAll();
+  $('#batch-name').value = today();
+  store.setMeta('batchName', $('#batch-name').value);
+  state.dirtySinceExport = false;
+  render();
+  toast('已清空，可以开始新的一批了');
+}
+
+// ---------- 启动 ----------
+async function init() {
+  const name = await store.getMeta('batchName');
+  $('#batch-name').value = name || today();
+  $('#batch-name').addEventListener('change', () => store.setMeta('batchName', $('#batch-name').value));
+  const saved = await store.loadAll();
+  state.records = saved.map(r => ({ ...r, v: 1 }));
+  state.dirtySinceExport = !!(await store.getMeta('dirty'));
+  render();
+
+  $('#pick').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
+  $('#camera').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
+  const intake = $('#intake');
+  ['dragenter', 'dragover'].forEach(t => intake.addEventListener(t, e => { e.preventDefault(); intake.classList.add('over'); }));
+  ['dragleave', 'drop'].forEach(t => intake.addEventListener(t, e => { if (t === 'dragleave' && intake.contains(e.relatedTarget)) return; intake.classList.remove('over'); }));
+  window.addEventListener('dragover', e => e.preventDefault());
+  window.addEventListener('drop', e => { e.preventDefault(); intake.classList.remove('over'); addFiles(e.dataTransfer?.files); });
+  document.addEventListener('paste', e => {
+    const files = [...(e.clipboardData?.files || [])];
+    if (!files.length) return;
+    e.preventDefault();
+    addFiles(files.map((f, i) => (f.name && f.name !== 'image.png') ? f
+      : new File([f], `粘贴的截图-${new Date().toLocaleTimeString().replace(/:/g, '')}${files.length > 1 ? '-' + (i + 1) : ''}.png`, { type: f.type || 'image/png' })));
+  });
+  $('#btn-xlsx').addEventListener('click', e => doExport('xlsx', e.currentTarget));
+  $('#btn-docx').addEventListener('click', e => doExport('docx', e.currentTarget));
+  $('#btn-new').addEventListener('click', askNewBatch);
+  $('#confirm-yes').addEventListener('click', newBatch);
+  $('#confirm-no').addEventListener('click', () => { $('#confirm').hidden = true; });
+  $('#viewer-close').addEventListener('click', closeViewer);
+  $('#viewer').addEventListener('click', e => { if (e.target.id === 'viewer') closeViewer(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#viewer').hidden) closeViewer(); });
+  window.addEventListener('beforeunload', () => store.setMeta('dirty', state.dirtySinceExport));
+  document.addEventListener('visibilitychange', () => { if (document.hidden) store.setMeta('dirty', state.dirtySinceExport); });
+
+  if (isWeChat) notice(h('span', {}, '在微信里打开时，导出的文件可能下载不了。建议点右上角「···」选「在浏览器打开」。'));
+  if ('serviceWorker' in navigator && location.protocol === 'https:') {
+    navigator.serviceWorker.register('sw.js').then(reg => {
+      const tell = () => toast('有新版本已经下载好，把页面关掉再打开就会更新', 5000);
+      if (reg.waiting && navigator.serviceWorker.controller) tell();
+      reg.addEventListener('updatefound', () => {
+        const nw = reg.installing;
+        nw?.addEventListener('statechange', () => { if (nw.state === 'installed' && navigator.serviceWorker.controller) tell(); });
+      });
+    }).catch(() => { /* 不影响使用 */ });
+  }
+}
+init();

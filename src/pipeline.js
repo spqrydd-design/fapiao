@@ -1,0 +1,200 @@
+// 一个文件（截图/照片/PDF）→ 一张或几张发票记录
+import { boxesFromOcr, boxesFromPdfItems } from './layout.js';
+import { extractFields } from './fields.js';
+import { runChecks, pruneUncertain } from './checks.js';
+import { categorize } from './categories.js';
+import { findPaperRect, edgeWhiteRatio } from './crop.js';
+import { ocrImage, readQr } from './ocr.js';
+
+const IMG_MAX = 2000;      // 放进 Word 的图片长边
+const OCR_MAX = 1800;      // 认字用的图片长边
+const OCR_MIN = 1300;      // 太小的截图放大到这个尺寸再认
+
+export const isPdf = f => /pdf/i.test(f.type) || /\.pdf$/i.test(f.name || '');
+export const isImage = f => /^image\//i.test(f.type) || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(f.name || '');
+
+function canvasOf(w, h) {
+  const c = document.createElement('canvas');
+  c.width = Math.max(1, Math.round(w)); c.height = Math.max(1, Math.round(h));
+  return c;
+}
+function scaled(src, sx, sy, sw, sh, maxSide, minSide = 0) {
+  let s = Math.min(1, maxSide / Math.max(sw, sh));
+  if (minSide && Math.max(sw, sh) * s < minSide) s = minSide / Math.max(sw, sh);
+  const c = canvasOf(sw * s, sh * s);
+  const g = c.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, c.width, c.height);
+  g.imageSmoothingQuality = 'high';
+  g.drawImage(src, sx, sy, sw, sh, 0, 0, c.width, c.height);
+  return c;
+}
+function rotated(src, quarterTurns) {
+  const q = ((quarterTurns % 4) + 4) % 4;
+  if (!q) return src;
+  const c = q % 2 ? canvasOf(src.height, src.width) : canvasOf(src.width, src.height);
+  const g = c.getContext('2d');
+  g.translate(c.width / 2, c.height / 2);
+  g.rotate(q * Math.PI / 2);
+  g.drawImage(src, -src.width / 2, -src.height / 2);
+  return c;
+}
+const dataOf = c => c.getContext('2d').getImageData(0, 0, c.width, c.height);
+const toBlob = (c, q = 0.88) => new Promise((res, rej) => c.toBlob(b => (b ? res(b) : rej(new Error('图片导出失败'))), 'image/jpeg', q));
+
+async function decodeImage(file) {
+  if (typeof createImageBitmap === 'function') {
+    try { return await createImageBitmap(file, { imageOrientation: 'from-image' }); } catch { /* 退回 <img> */ }
+  }
+  const url = URL.createObjectURL(file);
+  try {
+    const img = new Image();
+    img.src = url;
+    await img.decode();
+    return img;
+  } catch {
+    throw new Error('这个图片打不开。如果是 iPhone 的 HEIC 照片，请改成截图或 JPG 再上传。');
+  } finally {
+    URL.revokeObjectURL(url);
+  }
+}
+
+async function makeImage(canvas) {
+  const big = scaled(canvas, 0, 0, canvas.width, canvas.height, IMG_MAX);
+  const thumb = scaled(canvas, 0, 0, canvas.width, canvas.height, 520);
+  return { blob: await toBlob(big, 0.88), width: big.width, height: big.height, thumb: await toBlob(thumb, 0.75) };
+}
+
+function finish(fields, qr) {
+  pruneUncertain(fields, qr);
+  const checks = runChecks(fields, { qr });
+  return { fields, qr, checks, category: categorize(fields) };
+}
+
+const failCount = r => r.checks.filter(c => c.ok === false).length + (r.fields.uncertain || []).length;
+export const needsBetterOcr = r => r.source === 'ocr' && failCount(r) > 0;
+
+/** 认字 + 找字段（给定图片 canvas）。返回字段，以及认出的文字框（换算回 canvas 坐标）和倾斜角 */
+async function ocrCanvasFull(canvas, model, qr, onStatus) {
+  const c = scaled(canvas, 0, 0, canvas.width, canvas.height, OCR_MAX, OCR_MIN);
+  const lines = await ocrImage(dataOf(c), model, (got, total) => onStatus?.({ phase: 'download', got, total, model }));
+  const { boxes, angle } = boxesFromOcr(lines);
+  const k = canvas.width / c.width;
+  const quads = lines.map(l => l.box.map(([x, y]) => [x * k, y * k]));
+  return { fields: extractFields(boxes, { source: 'ocr', qr }), quads, angle };
+}
+async function ocrCanvas(canvas, model, qr, onStatus) {
+  return (await ocrCanvasFull(canvas, model, qr, onStatus)).fields;
+}
+
+/**
+ * 手机拍的纸质发票：按认出的文字范围（加二维码位置）裁掉桌面背景，并把拍歪的角度摆正。
+ * 没把握就原样返回。
+ */
+function framePhoto(full, quads, angleDeg, qrBox) {
+  if (quads.length < 8) return full;
+  const a = -angleDeg * Math.PI / 180;
+  const cx0 = full.width / 2, cy0 = full.height / 2;
+  const rot = ([x, y]) => [(x - cx0) * Math.cos(a) - (y - cy0) * Math.sin(a) + cx0, (x - cx0) * Math.sin(a) + (y - cy0) * Math.cos(a) + cy0];
+  const pts = quads.flat().map(rot);
+  if (qrBox) {
+    const k = full.width / qrBox.imgW;
+    for (const p of [[qrBox.x * k, qrBox.y * k], [qrBox.x2 * k, qrBox.y2 * k], [qrBox.x * k, qrBox.y2 * k], [qrBox.x2 * k, qrBox.y * k]]) pts.push(rot(p));
+  }
+  let minX = Math.min(...pts.map(p => p[0])), maxX = Math.max(...pts.map(p => p[0]));
+  let minY = Math.min(...pts.map(p => p[1])), maxY = Math.max(...pts.map(p => p[1]));
+  const w = maxX - minX, h = maxY - minY;
+  const area = (w * h) / (full.width * full.height);
+  if (area < 0.12 || (area > 0.9 && Math.abs(angleDeg) < 0.8)) return full;
+  const pad = Math.max(w, h) * 0.03;
+  minX = Math.max(-pad, minX - pad); minY = Math.max(-pad, minY - pad);
+  maxX = Math.min(full.width + pad, maxX + pad); maxY = Math.min(full.height + pad, maxY + pad);
+  const out = canvasOf(maxX - minX, maxY - minY);
+  const g = out.getContext('2d');
+  g.fillStyle = '#fff'; g.fillRect(0, 0, out.width, out.height);
+  g.imageSmoothingQuality = 'high';
+  g.translate(-minX, -minY);
+  g.translate(cx0, cy0);
+  g.rotate(a);
+  g.drawImage(full, -cx0, -cy0);
+  return out;
+}
+
+/** 处理图片：裁边 → 二维码 → 认字 → 字段 */
+async function processImage(file, { model, onStatus }) {
+  onStatus?.({ phase: 'open' });
+  const bmp = await decodeImage(file);
+  const W = bmp.width || bmp.naturalWidth, H = bmp.height || bmp.naturalHeight;
+  let full = scaled(bmp, 0, 0, W, H, 3200);
+  bmp.close?.();
+  const small = scaled(full, 0, 0, full.width, full.height, 900);
+  const rect = findPaperRect(dataOf(small));
+  if (rect) {
+    const k = full.width / small.width;
+    full = scaled(full, rect.x * k, rect.y * k, rect.w * k, rect.h * k, 3200);
+  }
+  onStatus?.({ phase: 'qr' });
+  let qr = await readQr(dataOf(scaled(full, 0, 0, full.width, full.height, 2000))).catch(() => null);
+  // 照片拍横了/倒了：按二维码方向转正
+  if (qr && Math.abs(qr.angle) > 45) {
+    const turns = -Math.round(qr.angle / 90);
+    full = rotated(full, turns);
+  }
+  const rotatedByQr = qr && Math.abs(qr.angle) > 45;
+  onStatus?.({ phase: 'ocr', model });
+  const { fields, quads, angle } = await ocrCanvasFull(full, model, qr, onStatus);
+  // 照片（四周不是白纸、也不是看 PDF 的灰边截图）：放进 Word 前裁掉背景、摆正
+  let pic = full;
+  if (!rect && edgeWhiteRatio(dataOf(small)) < 0.5) {
+    try { pic = framePhoto(full, quads, angle, rotatedByQr ? null : qr?.box); } catch { pic = full; }
+  }
+  const image = await makeImage(pic);
+  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped: !!rect || pic !== full }];
+}
+
+/** 处理 PDF：每页取文字；扫描件（没有文字）才认字；"销货清单"之类的附页跟在前一张发票后面 */
+async function processPdf(file, { model, onStatus }) {
+  onStatus?.({ phase: 'open' });
+  const { readPdf } = await import('./pdf.js');
+  const { pages, totalPages } = await readPdf(await file.arrayBuffer(), { onPage: (i, n) => onStatus?.({ phase: 'pdf', page: i, pages: n }) });
+  const out = [];
+  for (const pg of pages) {
+    const qr = await readQr(dataOf(pg.canvas)).catch(() => null);
+    const boxes = boxesFromPdfItems(pg.items);
+    const textLen = boxes.reduce((a, b) => a + b.text.length, 0);
+    let fields, source = 'pdf';
+    if (textLen >= 30) fields = extractFields(boxes, { pageW: pg.width, pageH: pg.height, source: 'pdf', qr });
+    else { onStatus?.({ phase: 'ocr', model }); fields = await ocrCanvas(pg.canvas, model, qr, onStatus); source = 'ocr'; }
+    const image = await makeImage(pg.canvas);
+    const isInvoice = fields.invoice_number || fields.total || qr;
+    const isAttachment = !isInvoice && out.length && /清单|附件|续页|明细/.test(boxes.map(b => b.text).join(''));
+    if (isAttachment || (!isInvoice && out.length)) {
+      // 附页：图片跟在上一张发票后面，明细也并进去
+      const prev = out[out.length - 1];
+      prev.extraImages = [...(prev.extraImages || []), image];
+      if (fields.items?.length && /详见|清单/.test(prev.fields.items.map(i => i.name).join(''))) {
+        prev.fields.items = fields.items;
+        Object.assign(prev, finish(prev.fields, prev.qr));
+      }
+      continue;
+    }
+    out.push({ ...finish(fields, qr), image, source, model: source === 'ocr' ? model : null, page: pg.pageNo, pages: totalPages });
+  }
+  if (!out.length) throw new Error('这个 PDF 里没找到发票内容');
+  return out;
+}
+
+export async function processFile(file, opts = {}) {
+  const o = { model: 'tiny', ...opts };
+  if (isPdf(file)) return processPdf(file, o);
+  if (isImage(file)) return processImage(file, o);
+  throw new Error('只支持图片（截图、照片）和 PDF 文件');
+}
+
+/** 用高精度模型重认一张（图片记录） */
+export async function reOcr(rec, model, onStatus) {
+  const bmp = await decodeImage(rec.image.blob);
+  const c = scaled(bmp, 0, 0, bmp.width || bmp.naturalWidth, bmp.height || bmp.naturalHeight, 3200);
+  bmp.close?.();
+  const fields = await ocrCanvas(c, model, rec.qr, onStatus);
+  return { ...finish(fields, rec.qr), model };
+}

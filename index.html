@@ -1,0 +1,92 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<title>发票整理</title>
+<meta name="description" content="截图、PDF 一批批传进来，在手机上自动认出发票信息、分好类，导出 Excel 统计表和 Word 原图给会计。">
+<meta name="theme-color" content="#eef2ef" media="(prefers-color-scheme: light)">
+<meta name="theme-color" content="#111715" media="(prefers-color-scheme: dark)">
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="icon" href="icons/icon.svg" type="image/svg+xml">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="发票整理">
+<link rel="stylesheet" href="app.css">
+<script type="importmap">{ "imports": { "fflate": "./vendor/fflate/index.js" } }</script>
+<script type="module" src="src/main.js"></script>
+</head>
+<body>
+<div class="wrap">
+  <header class="top">
+    <h1>发票整理</h1>
+    <p class="sub">截图、PDF 一批批传进来，自动认出金额、分好类，导出 Excel 统计表和 Word 原图给会计。所有处理都在这台设备上完成，发票不会上传。</p>
+  </header>
+
+  <section class="intake" id="intake" aria-label="添加发票">
+    <div class="batch-name">
+      <label for="batch-name">这一批叫</label>
+      <input id="batch-name" type="text" autocomplete="off" maxlength="40">
+    </div>
+    <div class="adders">
+      <label class="btn big primary" for="pick">
+        <span>选截图或 PDF</span>
+        <input id="pick" type="file" multiple accept="image/*,application/pdf,.pdf">
+      </label>
+      <label class="btn big" for="camera">
+        <span>拍照</span>
+        <input id="camera" type="file" accept="image/*" capture="environment">
+      </label>
+    </div>
+    <p class="hint desktop-only">也可以把文件拖到这里，或者截图后按 Ctrl+V（Mac 上 ⌘V）粘贴。</p>
+    <div class="progress" id="progress" hidden>
+      <div class="progress-text" id="progress-text"></div>
+      <div class="bar"><i id="progress-bar"></i></div>
+    </div>
+    <div class="notice" id="notice" hidden></div>
+  </section>
+
+  <section class="summary" id="summary" aria-label="分类统计" hidden>
+    <div class="summary-total">
+      <span class="label">合计</span>
+      <span class="num" id="sum-total">0.00</span>
+      <span class="count" id="sum-count"></span>
+    </div>
+    <ul class="chips" id="sum-cats"></ul>
+    <p class="attention" id="sum-attention" hidden></p>
+  </section>
+
+  <section class="empty" id="empty">
+    <h2>三步做完一批</h2>
+    <ol>
+      <li><b>传进来</b>：把收到的发票截图、电子发票 PDF 一次选好，也可以直接拍纸质发票。</li>
+      <li><b>看一眼</b>：每张会自动核对金额、大写、税号。标黄的地方点开对照原图改一下。</li>
+      <li><b>导出</b>：Excel 是分类统计表，Word 里是一页两张的发票原图，发给会计就行。</li>
+    </ol>
+    <p class="fine">第一次识别截图或照片时，要下载一个约 6 MB 的认字模型（只下一次，以后离线也能用）。电子发票 PDF 不需要下载。</p>
+  </section>
+
+  <section class="list" id="list" aria-label="这一批的发票"></section>
+</div>
+
+<footer class="actions" id="actions">
+  <button type="button" class="btn primary" id="btn-xlsx">导出 Excel</button>
+  <button type="button" class="btn primary" id="btn-docx">导出 Word</button>
+  <button type="button" class="btn ghost" id="btn-new">开始新的一批</button>
+  <div class="confirm" id="confirm" hidden>
+    <p id="confirm-text"></p>
+    <div class="confirm-btns">
+      <button type="button" class="btn danger" id="confirm-yes">清空，开始新的一批</button>
+      <button type="button" class="btn" id="confirm-no">取消</button>
+    </div>
+  </div>
+</footer>
+
+<div class="viewer" id="viewer" hidden>
+  <button type="button" class="viewer-close" id="viewer-close" aria-label="关闭">关闭</button>
+  <div class="viewer-body" id="viewer-body"></div>
+</div>
+<div class="toast" id="toast" role="status" aria-live="polite" hidden></div>
+<noscript><p class="notice">这个页面需要打开 JavaScript 才能用。</p></noscript>
+</body>
+</html>
