@@ -32,17 +32,19 @@ export function findPaperRect(img) {
   }
   const isWhite = k => R[k] >= WHITE && G[k] >= WHITE && B[k] >= WHITE;
 
-  // 1. 外圈
+  // 1. 外圈：几乎纯白（直接截的发票）就不裁。浅灰背景（240 左右）不算白
   const edge = [];
   for (let c = 0; c < cols; c++) edge.push(c, (rows - 1) * cols + c);
   for (let r = 1; r < rows - 1; r++) edge.push(r * cols, r * cols + cols - 1);
-  const whiteEdge = edge.filter(isWhite).length / edge.length;
-  if (whiteEdge > 0.5) return null;
+  const pureWhite = k => R[k] >= 250 && G[k] >= 250 && B[k] >= 250;
+  if (edge.filter(pureWhite).length / edge.length > 0.5) return null;
 
   // 2. 背景色 = 外圈各通道的中位数；从外圈把相近的颜色连片标成背景
   const med = arr => { const s = edge.map(k => arr[k]).sort((a, b) => a - b); return s[s.length >> 1]; };
   const bgR = med(R), bgG = med(G), bgB = med(B);
-  const TOL = 22;
+  // 背景越接近白色，"相近"的范围就要越小，不然白纸也会被当成背景
+  const bgMax = Math.max(bgR, bgG, bgB);
+  const TOL = Math.max(3, Math.min(22, (255 - bgMax) / 2));
   const like = k => Math.abs(R[k] - bgR) <= TOL && Math.abs(G[k] - bgG) <= TOL && Math.abs(B[k] - bgB) <= TOL;
   const bg = new Uint8Array(N);
   const stack = [];
@@ -79,7 +81,8 @@ export function findPaperRect(img) {
 
   // 4. 外框里白色要占大头
   let wcount = 0;
-  for (let y = best.minY; y <= best.maxY; y++) for (let x = best.minX; x <= best.maxX; x++) if (isWhite(y * cols + x)) wcount++;
+  const paperWhite = bgMax >= WHITE ? (k => R[k] > bgMax + TOL && G[k] > bgMax + TOL && B[k] > bgMax + TOL) : isWhite;
+  for (let y = best.minY; y <= best.maxY; y++) for (let x = best.minX; x <= best.maxX; x++) if (paperWhite(y * cols + x)) wcount++;
   if (wcount / (bw * bh) < 0.5) return null;
   const margin = Math.min(best.minX, best.minY, cols - 1 - best.maxX, rows - 1 - best.maxY);
   if (bw * bh > N * 0.97 && margin <= 1) return null;

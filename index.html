@@ -64,7 +64,7 @@
       <button type="button" class="btn primary" id="btn-xlsx">导出 Excel</button>
       <button type="button" class="btn primary" id="btn-docx">导出 Word</button>
       <button type="button" class="btn ghost" id="btn-new">开始新的一批</button>
-      <div class="confirm" id="confirm" hidden>
+      <div class="confirm" id="confirm" role="alertdialog" aria-labelledby="confirm-text" hidden>
         <p id="confirm-text"></p>
         <div class="confirm-btns">
           <button type="button" class="btn danger" id="confirm-yes">清空，开始新的一批</button>
@@ -90,7 +90,7 @@
         <li><b>看一眼</b>：每张会自动核对金额、大写、税号。标黄的地方点开对照原图改一下。</li>
         <li><b>导出</b>：Excel 是分类统计表，Word 里是一页两张的发票原图，发给会计就行。</li>
       </ol>
-      <p class="fine">第一次识别截图或照片时，要下载一个约 6 MB 的认字模型（只下一次，以后离线也能用）。电子发票 PDF 不需要下载。</p>
+      <p class="fine">第一次识别截图或照片时，要下载大约 10 MB 的认字文件（只下一次，用过以后没网也能用）。电子发票 PDF 不需要下载这些。</p>
     </section>
 
     <section class="list" id="list" aria-label="这一批的发票"></section>

@@ -49,6 +49,7 @@ export async function decodeQr(imageData) {
     results = await readBarcodes(imageData, { formats: ['QRCode'], tryHarder: true, tryRotate: true, maxNumberOfSymbols: 4 });
   } catch (e) {
     console.warn('二维码读取失败', e);
+    prepared = false;          // 可能是读码组件没加载成功（网络抖动），下次重新准备
     return null;
   }
   for (const r of results) {

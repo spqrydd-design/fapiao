@@ -9,14 +9,15 @@ export function exportOrder(records) {
     ((a.addedAt || 0) - (b.addedAt || 0)) || ((a.page || 0) - (b.page || 0)));
 }
 
-/** 发票号码重复的标出来：rec.duplicateOf = 第一次出现的那张在导出顺序里的序号（从 1 开始） */
+/** 发票号码重复的标出来：rec.duplicateOf = 第一次出现的那张的编号（编号不算重复的，和界面上"第 N 张"一致） */
 export function markDuplicates(ordered) {
   const seen = new Map();
-  ordered.forEach((r, i) => {
+  let n = 0;
+  for (const r of ordered) {
     const key = r.fields?.invoice_number ? `${r.fields.invoice_code || ''}#${r.fields.invoice_number}` : null;
     r.duplicateOf = null;
-    if (!key) return;
-    if (seen.has(key)) r.duplicateOf = seen.get(key);
-    else seen.set(key, i + 1);
-  });
+    if (key && seen.has(key)) { r.duplicateOf = seen.get(key); continue; }
+    n++;
+    if (key) seen.set(key, n);
+  }
 }

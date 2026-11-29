@@ -12,7 +12,7 @@
 //   workbook 里设 fullCalcOnLoad，Excel 打开时会重算。
 // - 输出是确定性的：同样的输入 → 同样的字节（zip 时间戳固定，不写当前时间）。
 
-import { zipSync, strToU8 } from 'fflate';
+import { zipSync, strToU8 } from '../vendor/fflate/index.js';
 
 export const XLSX_MIME = 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet';
 

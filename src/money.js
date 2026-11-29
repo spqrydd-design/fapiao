@@ -69,7 +69,7 @@ export function parseUpper(raw) {
   let s = String(raw).replace(/[\s⊗ⓧⓍ⨂×Xx:：()（）]/g, '').replace(/人民币|大写|价税合计/g, '');
   s = s.replace(/小写.*$/, '');
   let sign = 1;
-  if (s.startsWith('负')) { sign = -1; s = s.slice(1); }
+  if (s.startsWith('负')) { sign = -1; s = s.slice(1).replace(/^数/, ''); }
   s = s.replace(/元/g, '圆').replace(/[正整]/g, '');
   if (!s) return null;
   let intPart = s, frac = '';

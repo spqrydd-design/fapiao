@@ -121,6 +121,8 @@ export function groupRows(boxes) {
 
 /** 一个框里如果有空格分隔的几段，按字数比例估计每段的位置（表格里相邻两列被认成一个框时用） */
 export function splitBox(b) {
+  const text = b.text.replace(/(\d)[,，]\s+(\d{3})(?!\d)/g, '$1,$2');
+  if (text !== b.text) b = { ...b, text };
   const parts = b.text.split(/\s+/).filter(Boolean);
   if (parts.length < 2) return [b];
   const total = b.text.length;

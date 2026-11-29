@@ -7,7 +7,7 @@ import { findPaperRect, edgeWhiteRatio } from './crop.js';
 import { ocrImage, readQr } from './ocr.js';
 
 const IMG_MAX = 2000;      // 放进 Word 的图片长边
-const OCR_MAX = 1800;      // 认字用的图片长边
+const OCR_MAX = 1600;      // 认字用的图片长边（再大手机内存吃紧，准确率也不再提高）
 const OCR_MIN = 1300;      // 太小的截图放大到这个尺寸再认
 
 export const isPdf = f => /pdf/i.test(f.type) || /\.pdf$/i.test(f.name || '');
@@ -61,7 +61,9 @@ async function decodeImage(file) {
 async function makeImage(canvas) {
   const big = scaled(canvas, 0, 0, canvas.width, canvas.height, IMG_MAX);
   const thumb = scaled(canvas, 0, 0, canvas.width, canvas.height, 520);
-  return { blob: await toBlob(big, 0.88), width: big.width, height: big.height, thumb: await toBlob(thumb, 0.75) };
+  const out = { blob: await toBlob(big, 0.88), width: big.width, height: big.height, thumb: await toBlob(thumb, 0.75) };
+  for (const c of [big, thumb]) { c.width = 0; c.height = 0; }
+  return out;
 }
 
 function finish(fields, qr) {
@@ -76,9 +78,11 @@ export const needsBetterOcr = r => r.source === 'ocr' && failCount(r) > 0;
 /** 认字 + 找字段（给定图片 canvas）。返回字段，以及认出的文字框（换算回 canvas 坐标）和倾斜角 */
 async function ocrCanvasFull(canvas, model, qr, onStatus) {
   const c = scaled(canvas, 0, 0, canvas.width, canvas.height, OCR_MAX, OCR_MIN);
-  const lines = await ocrImage(dataOf(c), model, (got, total) => onStatus?.({ phase: 'download', got, total, model }));
-  const { boxes, angle } = boxesFromOcr(lines);
   const k = canvas.width / c.width;
+  const img = dataOf(c);
+  c.width = 0; c.height = 0;
+  const lines = await ocrImage(img, model, (got, total) => onStatus?.({ phase: 'download', got, total, model }));
+  const { boxes, angle } = boxesFromOcr(lines);
   const quads = lines.map(l => l.box.map(([x, y]) => [x * k, y * k]));
   return { fields: extractFields(boxes, { source: 'ocr', qr }), quads, angle };
 }
@@ -148,38 +152,54 @@ async function processImage(file, { model, onStatus }) {
     try { pic = framePhoto(full, quads, angle, rotatedByQr ? null : qr?.box); } catch { pic = full; }
   }
   const image = await makeImage(pic);
-  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped: !!rect || pic !== full }];
+  const cropped = !!rect || pic !== full;
+  for (const c of new Set([pic, full, small])) { c.width = 0; c.height = 0; }
+  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped }];
 }
 
 /** 处理 PDF：每页取文字；扫描件（没有文字）才认字；"销货清单"之类的附页跟在前一张发票后面 */
 async function processPdf(file, { model, onStatus }) {
   onStatus?.({ phase: 'open' });
-  const { readPdf } = await import('./pdf.js');
-  const { pages, totalPages } = await readPdf(await file.arrayBuffer(), { onPage: (i, n) => onStatus?.({ phase: 'pdf', page: i, pages: n }) });
+  const { pdfPages, release, MAX_PAGES } = await import('./pdf.js');
   const out = [];
-  for (const pg of pages) {
-    const qr = await readQr(dataOf(pg.canvas)).catch(() => null);
-    const boxes = boxesFromPdfItems(pg.items);
-    const textLen = boxes.reduce((a, b) => a + b.text.length, 0);
-    let fields, source = 'pdf';
-    if (textLen >= 30) fields = extractFields(boxes, { pageW: pg.width, pageH: pg.height, source: 'pdf', qr });
-    else { onStatus?.({ phase: 'ocr', model }); fields = await ocrCanvas(pg.canvas, model, qr, onStatus); source = 'ocr'; }
-    const image = await makeImage(pg.canvas);
-    const isInvoice = fields.invoice_number || fields.total || qr;
-    const isAttachment = !isInvoice && out.length && /清单|附件|续页|明细/.test(boxes.map(b => b.text).join(''));
-    if (isAttachment || (!isInvoice && out.length)) {
-      // 附页：图片跟在上一张发票后面，明细也并进去
-      const prev = out[out.length - 1];
-      prev.extraImages = [...(prev.extraImages || []), image];
-      if (fields.items?.length && /详见|清单/.test(prev.fields.items.map(i => i.name).join(''))) {
-        prev.fields.items = fields.items;
-        Object.assign(prev, finish(prev.fields, prev.qr));
+  let totalPages = 0;
+  for await (const pg of pdfPages(await file.arrayBuffer())) {
+    totalPages = pg.totalPages;
+    onStatus?.({ phase: 'pdf', page: pg.pageNo, pages: Math.min(pg.totalPages, MAX_PAGES) });
+    try {
+      const qr = await readQr(dataOf(scaled(pg.canvas, 0, 0, pg.canvas.width, pg.canvas.height, 2000))).catch(() => null);
+      const boxes = boxesFromPdfItems(pg.items);
+      const pageText = boxes.map(b => b.text).join('');
+      const textLen = pageText.replace(/\s/g, '').length;
+      // 有字但没有一个汉字：通常是字体没嵌进 PDF、读出来是乱码，改用认字
+      const garbled = textLen >= 30 && !/[\u4e00-\u9fa5]/.test(pageText);
+      let fields, source = 'pdf';
+      if (textLen >= 30 && !garbled) fields = extractFields(boxes, { pageW: pg.width, pageH: pg.height, source: 'pdf', qr });
+      else { onStatus?.({ phase: 'ocr', model }); fields = await ocrCanvas(pg.canvas, model, qr, onStatus); source = 'ocr'; }
+      const image = await makeImage(pg.canvas);
+      const head = pageText.slice(0, 200);
+      // 销货清单 / 附页：上面也印着发票号码，但不是一张新发票
+      const isList = /清单/.test(head) && !/价税合计/.test(pageText);
+      const isInvoice = !isList && (fields.invoice_number || fields.total || qr);
+      if (out.length && !isInvoice) {
+        const prev = out[out.length - 1];
+        prev.extraImages = [...(prev.extraImages || []), image];
+        if (isList && fields.items?.length && /详见|清单/.test(prev.fields.items.map(i => i.name).join(''))) {
+          prev.fields.items = fields.items;
+          Object.assign(prev, finish(prev.fields, prev.qr));
+        }
+        continue;
       }
-      continue;
+      if ((pageText.match(/发票号码/g) || []).length >= 2) {
+        fields.notes.push({ field: 'invoice_number', text: '这一页好像有两张发票，只认出了第一张；第二张请单独截图再传' });
+      }
+      out.push({ ...finish(fields, qr), image, source, model: source === 'ocr' ? model : null, page: pg.pageNo, pages: pg.totalPages });
+    } finally {
+      release(pg.canvas);
     }
-    out.push({ ...finish(fields, qr), image, source, model: source === 'ocr' ? model : null, page: pg.pageNo, pages: totalPages });
   }
   if (!out.length) throw new Error('这个 PDF 里没找到发票内容');
+  if (totalPages > MAX_PAGES) out[out.length - 1].fields.notes.push({ field: 'invoice_number', text: `这个 PDF 有 ${totalPages} 页，只处理了前 ${MAX_PAGES} 页` });
   return out;
 }
 
@@ -196,5 +216,6 @@ export async function reOcr(rec, model, onStatus) {
   const c = scaled(bmp, 0, 0, bmp.width || bmp.naturalWidth, bmp.height || bmp.naturalHeight, 3200);
   bmp.close?.();
   const fields = await ocrCanvas(c, model, rec.qr, onStatus);
+  c.width = 0; c.height = 0;
   return { ...finish(fields, rec.qr), model };
 }

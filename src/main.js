@@ -8,11 +8,12 @@ import { exportOrder, markDuplicates } from './order.js';
 import * as store from './store.js';
 
 const $ = s => document.querySelector(s);
-const state = { records: [], queue: [], busy: false, dirtySinceExport: false, filter: 'all' };
+const state = { records: [], queue: [], busy: false, filter: 'all', batchId: null, rev: 0, exported: { xlsx: -1, docx: -1 } };
 const urls = new Map();            // 记录 id → 缩略图地址
 const fullUrls = new Map();        // 记录 id → 大图地址（展开核对时用）
 const cardEls = new Map();         // 记录 id → 卡片元素
-let saveTimer = null;
+const groupEls = new Map();        // 类别 → 分组标题元素
+const saveTimers = new Map();      // 记录 id → 延迟保存的计时器
 
 // ---------- 小工具 ----------
 function h(tag, props = {}, ...kids) {
@@ -45,6 +46,8 @@ function notice(html) {
 const isWeChat = /MicroMessenger/i.test(navigator.userAgent);
 const isMobile = matchMedia('(hover: none) and (pointer: coarse)').matches;
 const done = () => state.records.filter(r => r.status === 'done');
+/** 要计入合计、要导出的：处理好的、且不是重复的 */
+const counted = () => { const list = exportOrder(done()); markDuplicates(list); return list.filter(r => !r.duplicateOf); };
 function thumbUrl(r) {
   if (urls.has(r.id)) return urls.get(r.id);
   const blob = r.image?.thumb || r.image?.blob;
@@ -65,15 +68,28 @@ function fullUrlsOf(r) {
 const needsLook = r => r.status !== 'done' || verdict(r).level === 'warn' || !!r.duplicateOf;
 
 // ---------- 保存 ----------
+/** 存到本机。已经删掉的、上一批的不存（避免"复活"）；没处理完/失败的连原文件一起存，刷新后还能接着处理 */
 function persist(r) {
-  if (r.status !== 'done' && r.status !== 'error') return;
+  if (!state.records.includes(r)) return;
   const { file, ...rest } = r;
-  store.put(rest);
+  const rec = { ...rest, batchId: state.batchId };
+  if (r.status !== 'done' && file) rec.file = file;
+  store.put(rec);
 }
 function persistSoon(r) {
-  clearTimeout(saveTimer);
-  saveTimer = setTimeout(() => persist(r), 400);
+  clearTimeout(saveTimers.get(r.id));
+  saveTimers.set(r.id, setTimeout(() => { saveTimers.delete(r.id); persist(r); }, 400));
 }
+function flushSaves() {
+  for (const [id, t] of saveTimers) { clearTimeout(t); const r = state.records.find(x => x.id === id); if (r) persist(r); }
+  saveTimers.clear();
+}
+/** 数据有变化：用来判断"导出以后又改过" */
+function changed() {
+  state.rev++;
+  store.setMeta('rev', state.rev);
+}
+const notExported = () => ['xlsx', 'docx'].filter(k => state.exported[k] !== state.rev);
 
 // ---------- 添加文件 ----------
 function addFiles(list) {
@@ -83,13 +99,17 @@ function addFiles(list) {
   for (const f of files) {
     if (!isPdf(f) && !isImage(f)) { skipped++; continue; }
     const key = `${f.name}|${f.size}|${f.lastModified}`;
+    // 之前没处理成的同一个文件：换成这次新加的
+    const failed = state.records.find(r => r.fileKey === key && r.status === 'error');
+    if (failed) removeRecord(failed, true);
     if (f.name && state.records.some(r => r.fileKey === key)) { skipped++; continue; }
     const r = { id: uid(), fileKey: key, fileName: f.name || `粘贴的截图 ${new Date().toLocaleTimeString()}`, file: f, status: 'queued', addedAt: Date.now() + state.queue.length, v: 1 };
     state.records.push(r);
     state.queue.push(r);
+    persist(r);
   }
   if (skipped) toast(`有 ${skipped} 个文件跳过了（不是图片/PDF，或已经加过）`);
-  state.dirtySinceExport = true;
+  changed();
   render();
   pump();
 }
@@ -128,18 +148,19 @@ async function pump() {
           }
         }
         const idx = state.records.indexOf(r);
-        if (idx < 0) continue;            // 处理中被删掉了
+        if (idx < 0) continue;            // 处理中被删掉了，或者已经开始新的一批
         const made = results.map((res, i) => ({
           ...res, id: i === 0 ? r.id : uid(), fileKey: r.fileKey, fileName: r.fileName, addedAt: r.addedAt, status: 'done', v: r.v + 1,
         }));
         state.records.splice(idx, 1, ...made);
         made.forEach(persist);
+        changed();
       } catch (err) {
         console.error(err);
+        if (!state.records.includes(r)) continue;
         r.status = 'error'; r.error = friendly(err); r.v++;
-        persist(r);
+        persist(r);                       // 原文件一起留着，可以点"重试"
       }
-      delete r.file;
       render();
     }
   } finally {
@@ -149,15 +170,20 @@ async function pump() {
   }
 }
 
+/** 两次识别结果取更好的那个；用户手动选过的类别不动 */
 function pickBetter(target, cand) {
   const score = x => x.checks.filter(c => c.ok === false).length + (x.fields.uncertain || []).length;
-  if (score(cand) <= score(target)) Object.assign(target, cand);
+  if (score(cand) > score(target)) return false;
+  const keepCat = target.categoryManual ? target.category : null;
+  Object.assign(target, cand);
+  if (keepCat) target.category = keepCat;
+  return true;
 }
 
 function friendly(err) {
   const m = String(err?.message || err || '');
   if (/HEIC|打不开|PDF|只支持|没找到/.test(m)) return m;
-  if (/下载失败|fetch|network|Failed to fetch/i.test(m)) return '认字模型下载失败，请检查网络后点"重新识别"。';
+  if (/下载失败|fetch|network|Failed to fetch|import/i.test(m)) return '网络不太好，认字需要的文件没下载下来。请检查网络后点「重试」。';
   if (/memory|内存|allocation/i.test(m)) return '手机内存不够，处理不了这张图。可以换一张小一点的截图再试。';
   return '这张没能处理：' + m.slice(0, 80);
 }
@@ -182,10 +208,11 @@ function render() {
 }
 
 function renderSummary() {
-  const list = exportOrder(done());
-  markDuplicates(list);
-  $('#summary').hidden = !list.length;
-  if (!list.length) return;
+  const all = exportOrder(done());
+  markDuplicates(all);
+  const list = all.filter(r => !r.duplicateOf);
+  $('#summary').hidden = !all.length;
+  if (!all.length) return;
   const cats = new Map();
   let total = 0;
   for (const r of list) {
@@ -198,10 +225,10 @@ function renderSummary() {
   $('#sum-cats').replaceChildren(...[...cats.entries()].map(([cat, c]) =>
     h('li', {}, h('b', { text: cat }), `${c.n} 张`, h('span', { class: 'num', text: '¥' + fmtMoney(c.t) }))));
   const warn = list.filter(r => verdict(r).level === 'warn').length;
-  const dup = list.filter(r => r.duplicateOf).length;
+  const dup = all.length - list.length;
   const parts = [];
   if (warn) parts.push(`${warn} 张需要看一眼（标黄）`);
-  if (dup) parts.push(`${dup} 张发票号码重复，可能传了两次`);
+  if (dup) parts.push(`另有 ${dup} 张和前面的发票号码重复，没算进合计，也不会导出`);
   $('#sum-attention').hidden = !parts.length;
   $('#sum-attention').textContent = parts.join('；');
 }
@@ -217,26 +244,37 @@ function renderList() {
   $('#f-warn').textContent = warnCount ? `只看要核对的（${warnCount}）` : '只看要核对的';
   for (const [id, on] of [['#f-all', state.filter === 'all'], ['#f-warn', state.filter === 'warn']]) { $(id).classList.toggle('on', on); $(id).setAttribute('aria-pressed', String(on)); }
   const ordered = allDone;
-  const seqOf = new Map(ordered.map((r, i) => [r.id, i + 1]));
+  const seqOf = new Map(ordered.filter(r => !r.duplicateOf).map((r, i) => [r.id, i + 1]));
   const nodes = [];
   for (const r of pending) nodes.push(card(r));
   let lastCat = null;
   const catTotals = new Map();
-  for (const r of ordered) { const t = catTotals.get(r.category) || 0; catTotals.set(r.category, t + (toCents(r.fields.total) || 0)); }
+  for (const r of ordered) { if (r.duplicateOf) continue; const t = catTotals.get(r.category) || 0; catTotals.set(r.category, t + (toCents(r.fields.total) || 0)); }
   const shown = state.filter === 'warn' ? ordered.filter(needsLook) : ordered;
   if (state.filter === 'warn' && !shown.length && !pending.length && ordered.length) nodes.push(h('p', { class: 'empty-filter', text: '都核对好了，没有需要看的。' }));
   for (const r of shown) {
     const seq = seqOf.get(r.id);
     if (r.category !== lastCat) {
       lastCat = r.category;
-      nodes.push(h('h3', { class: 'group-title' }, h('span', { text: r.category }), h('span', { class: 'num', text: '¥' + fmtMoney(catTotals.get(r.category)) })));
+      let g = groupEls.get(r.category);
+      if (!g) { g = h('h3', { class: 'group-title' }, h('span', { text: r.category }), h('span', { class: 'num' })); groupEls.set(r.category, g); }
+      g.lastChild.textContent = '¥' + fmtMoney(catTotals.get(r.category) || 0);
+      nodes.push(g);
     }
     const el = card(r);
-    el.querySelector('.seq').textContent = `第 ${seq} 张`;
+    el.querySelector('.seq').textContent = seq ? `第 ${seq} 张` : '重复';
     nodes.push(el);
   }
-  // 保留已有卡片元素（展开状态、正在输入的内容不丢）
-  box.replaceChildren(...nodes);
+  // 只挪动位置变了的元素：正在输入的框、展开的卡片都不受影响
+  const active = document.activeElement;
+  const activeId = active?.id, selA = active?.selectionStart, selB = active?.selectionEnd;
+  let i = 0;
+  for (const n of nodes) { const cur = box.childNodes[i]; if (cur !== n) box.insertBefore(n, cur || null); i++; }
+  while (box.childNodes.length > nodes.length) box.lastChild.remove();
+  if (activeId && document.activeElement !== active) {
+    const el = document.getElementById(activeId);
+    if (el) { el.focus({ preventScroll: true }); try { el.setSelectionRange(selA, selB); } catch { /* 不是文本框 */ } }
+  }
   for (const id of [...cardEls.keys()]) if (!state.records.some(r => r.id === id)) { cardEls.delete(id); dropUrl(id); }
 }
 
@@ -263,7 +301,8 @@ function buildCard(r) {
       h('div', { class: `state ${r.status === 'error' ? 'err' : ''}` },
         working ? h('span', { class: 'spin', 'aria-hidden': 'true' }) : null,
         h('span', { text: r.status === 'error' ? r.error : working ? '正在识别…' : '等前面的处理完' }),
-        r.status === 'error' ? h('button', { type: 'button', class: 'btn small', text: '删除', onclick: () => removeRecord(r) }) : null),
+        r.status === 'error' && r.file ? h('button', { type: 'button', class: 'btn small', text: '重试', onclick: () => retry(r) }) : null,
+        r.status === 'error' ? h('button', { type: 'button', class: 'btn small ghost', text: '删除', onclick: () => removeRecord(r) }) : null),
     );
     return el;
   }
@@ -290,10 +329,10 @@ function catSelect(r) {
   const opts = [...new Set([...CATEGORIES, r.category])];
   const sel = h('select', { class: 'cat', 'aria-label': '类别' }, ...opts.map(c => h('option', { value: c, text: c, selected: c === r.category })));
   sel.addEventListener('change', () => {
-    r.category = sel.value; r.categoryManual = true; r.v++;
-    persistSoon(r); state.dirtySinceExport = true;
+    r.category = sel.value; r.categoryManual = true;
+    persistSoon(r); changed();
     render();
-    requestAnimationFrame(() => cardEls.get(r.id)?.scrollIntoView({ block: 'nearest' }));
+    requestAnimationFrame(() => { cardEls.get(r.id)?.scrollIntoView({ block: 'nearest' }); sel.focus({ preventScroll: true }); });
   });
   return sel;
 }
@@ -305,7 +344,13 @@ function refreshHead(r, el) {
   const slot = el.querySelector('.pill-slot');
   if (slot) {
     slot.replaceChildren(h('span', { class: `pill ${v.level}`, text: v.text }));
-    if (r.duplicateOf) slot.append(' ', h('span', { class: 'pill dup', text: `与第 ${r.duplicateOf} 张重复` }));
+    if (r.duplicateOf) slot.append(' ', h('span', { class: 'pill dup', text: `和第 ${r.duplicateOf} 张重复，不计入合计和导出` }));
+  }
+  // 改了字段后自动换了类别：下拉框也跟着变
+  const sel = el.querySelector('select.cat');
+  if (sel && sel.value !== r.category) {
+    if (![...sel.options].some(o => o.value === r.category)) sel.append(h('option', { value: r.category, text: r.category }));
+    sel.value = r.category;
   }
   const seller = el.querySelector('.seller');
   if (seller) seller.textContent = f.seller_name || f.title || r.fileName;
@@ -393,12 +438,14 @@ function buildDetail(r) {
     pruneUncertain(f, r.qr);
     r.checks = runChecks(f, { qr: r.qr });
     if (!r.categoryManual) r.category = categorize(f);
-    state.dirtySinceExport = true;
+    r.editRev = (r.editRev || 0) + 1;
+    changed();
     persistSoon(r);
     refreshHead(r, cardEls.get(r.id));
     renderSummary();
   });
-  wrap.addEventListener('change', () => { r.v++; cardEls.get(r.id).dataset.v = String(r.v); render(); });
+  // 改完离开输入框：只重新排一下顺序（日期、类别可能变了），卡片本身不重建
+  wrap.addEventListener('change', () => render());
   return outer;
 }
 
@@ -411,19 +458,24 @@ async function upgradeOcr(r, btn) {
   }
   btn.disabled = true;
   btn.textContent = '正在用高精度模式识别…';
+  const editRev = r.editRev || 0;
   try {
     const res = await reOcr(r, 'small', s => {
       if (s.phase === 'download') btn.textContent = s.total ? `正在下载高精度模型 ${(s.got / 1e6).toFixed(1)} / ${(s.total / 1e6).toFixed(1)} MB` : `正在下载高精度模型，已下载 ${(s.got / 1e6).toFixed(1)} MB`;
     });
-    const before = r.checks.filter(c => c.ok === false).length + (r.fields.uncertain || []).length;
-    pickBetter(r, res);
+    if (!state.records.includes(r)) return;
+    if ((r.editRev || 0) !== editRev) {
+      btn.disabled = false; btn.textContent = '用高精度模式再认一次';
+      toast('识别期间你改过这张发票，已保留你的修改');
+      return;
+    }
+    const replaced = pickBetter(r, res);
     r.model = 'small';
-    if (!r.categoryManual) r.category = categorize(r.fields);
-    const after = r.checks.filter(c => c.ok === false).length + (r.fields.uncertain || []).length;
     r.v++;
+    if (replaced) changed();
     persist(r);
     render();
-    toast(after < before ? '高精度模式认得更好，已经换成新的结果' : '高精度模式的结果没有更好，保留原来的');
+    toast(replaced ? '高精度模式认得更好，已经换成新的结果' : '高精度模式的结果没有更好，保留原来的');
   } catch (e) {
     btn.disabled = false;
     btn.textContent = '用高精度模式再认一次';
@@ -431,13 +483,22 @@ async function upgradeOcr(r, btn) {
   }
 }
 
-function removeRecord(r) {
+function removeRecord(r, quiet = false) {
+  clearTimeout(saveTimers.get(r.id)); saveTimers.delete(r.id);
   state.records = state.records.filter(x => x !== r);
   state.queue = state.queue.filter(x => x !== r);
   store.remove(r.id);
-  state.dirtySinceExport = true;
+  if (quiet) return;
+  changed();
   render();
   toast('已删除');
+}
+function retry(r) {
+  r.status = 'queued'; r.error = ''; r.v++;
+  state.queue.push(r);
+  persist(r);
+  render();
+  pump();
 }
 
 function openViewer(r) {
@@ -479,8 +540,9 @@ async function saveFile(bytes, filename, ext) {
 }
 
 async function doExport(kind, btn) {
-  const recs = done();
+  const recs = counted();
   if (!recs.length) return;
+  flushSaves();
   const name = safeName($('#batch-name').value);
   const old = btn.textContent;
   btn.disabled = true; btn.textContent = '正在生成…';
@@ -489,13 +551,17 @@ async function doExport(kind, btn) {
     const bytes = kind === 'xlsx' ? ex.buildExcel(recs) : await ex.buildWord(recs);
     const filename = kind === 'xlsx' ? `发票统计-${name}.xlsx` : `发票原件-${name}.docx`;
     const how = await saveFile(bytes, filename, kind);
-    if (how !== 'cancelled') {
-      state.dirtySinceExport = false;
-      toast(how === 'shared' ? `已生成 ${filename}` : `已下载 ${filename}`);
-      if (isWeChat && how === 'downloaded') {
-        notice(h('span', {}, '微信里可能下载不了文件。请点右上角「···」，选「在浏览器打开」后再导出。'));
-      }
+    if (how === 'cancelled') return;
+    if (isWeChat && how === 'downloaded') {
+      // 微信不让网页下载文件，这次不算导出成功
+      notice(h('span', {}, '微信里下载不了文件。请点右上角「···」，选「在浏览器打开」，再点导出。'));
+      toast('微信里下载不了，请换到浏览器里导出', 4000);
+      return;
     }
+    state.exported[kind] = state.rev;
+    store.setMeta('exported', { ...state.exported });
+    const dup = done().length - recs.length;
+    toast(`${how === 'shared' ? '已生成' : '已下载'} ${filename}${dup ? `（${dup} 张重复的没放进去）` : ''}`, 3200);
   } catch (e) {
     console.error(e);
     toast('生成文件失败：' + String(e?.message || e).slice(0, 60));
@@ -506,22 +572,32 @@ async function doExport(kind, btn) {
 
 function askNewBatch() {
   const n = state.records.length;
-  $('#confirm-text').textContent = state.dirtySinceExport
-    ? `这一批的 ${n} 张还没导出过（或导出后又改过）。清空后就找不回了，确定吗？`
-    : `清空这一批的 ${n} 张，开始新的一批？已导出的文件不受影响。`;
+  const missing = notExported().map(k => (k === 'xlsx' ? 'Excel' : 'Word'));
+  const busy = state.records.some(r => r.status === 'queued' || r.status === 'working');
+  $('#confirm-text').textContent = busy
+    ? `还有发票正在处理。清空后这一批的 ${n} 张都会删掉，确定吗？`
+    : missing.length
+      ? `这一批的 ${n} 张还没导出 ${missing.join(' 和 ')}（或者导出以后又改过）。清空后就找不回了，确定吗？`
+      : `清空这一批的 ${n} 张，开始新的一批？已经导出的文件不受影响。`;
   $('#confirm').hidden = false;
-  $('#confirm-yes').focus();
+  $('#confirm-no').focus();
 }
+function closeConfirm() { $('#confirm').hidden = true; $('#btn-new').focus(); }
 async function newBatch() {
   $('#confirm').hidden = true;
+  for (const t of saveTimers.values()) clearTimeout(t);
+  saveTimers.clear();
   state.queue = [];
   state.records = [];
   for (const id of [...urls.keys()]) dropUrl(id);
-  cardEls.clear();
+  cardEls.clear(); groupEls.clear();
+  state.batchId = uid();
+  await store.setMeta('batchId', state.batchId);
   await store.clearAll();
   $('#batch-name').value = today();
   store.setMeta('batchName', $('#batch-name').value);
-  state.dirtySinceExport = false;
+  state.rev = 0; state.exported = { xlsx: 0, docx: 0 };
+  store.setMeta('rev', 0); store.setMeta('exported', { ...state.exported });
   render();
   toast('已清空，可以开始新的一批了');
 }
@@ -531,10 +607,23 @@ async function init() {
   const name = await store.getMeta('batchName');
   $('#batch-name').value = name || today();
   $('#batch-name').addEventListener('change', () => store.setMeta('batchName', $('#batch-name').value));
-  const saved = await store.loadAll();
-  state.records = saved.map(r => ({ ...r, v: 1 }));
-  state.dirtySinceExport = !!(await store.getMeta('dirty'));
+  state.batchId = (await store.getMeta('batchId')) || null;
+  if (!state.batchId) { state.batchId = uid(); await store.setMeta('batchId', state.batchId); }
+  state.rev = (await store.getMeta('rev')) || 0;
+  state.exported = { xlsx: -1, docx: -1, ...((await store.getMeta('exported')) || {}) };
+  const saved = (await store.loadAll()).filter(r => !r.batchId || r.batchId === state.batchId);
+  state.records = saved.map(r => {
+    const x = { ...r, v: 1 };
+    if (x.status === 'queued' || x.status === 'working') {
+      if (x.file) { x.status = 'queued'; state.queue.push(x); }
+      else { x.status = 'error'; x.error = '页面关闭时这张还没处理完，请重新添加'; }
+    }
+    return x;
+  });
+  state.queue.sort((a, b) => a.addedAt - b.addedAt);
   render();
+  if (state.queue.length) pump();
+  if (!store.available) notice(h('span', {}, '这个浏览器不让网页在本机保存数据（可能是无痕模式），刷新或关闭页面后这一批会丢失，请处理完马上导出。'));
 
   $('#pick').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
   $('#camera').addEventListener('change', e => { addFiles(e.target.files); e.target.value = ''; });
@@ -556,12 +645,22 @@ async function init() {
   $('#f-all').addEventListener('click', () => { state.filter = 'all'; renderList(); });
   $('#f-warn').addEventListener('click', () => { state.filter = 'warn'; renderList(); });
   $('#confirm-yes').addEventListener('click', newBatch);
-  $('#confirm-no').addEventListener('click', () => { $('#confirm').hidden = true; });
+  $('#confirm-no').addEventListener('click', closeConfirm);
   $('#viewer-close').addEventListener('click', closeViewer);
   $('#viewer').addEventListener('click', e => { if (e.target.id === 'viewer') closeViewer(); });
-  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#viewer').hidden) closeViewer(); });
-  window.addEventListener('beforeunload', () => store.setMeta('dirty', state.dirtySinceExport));
-  document.addEventListener('visibilitychange', () => { if (document.hidden) store.setMeta('dirty', state.dirtySinceExport); });
+  document.addEventListener('keydown', e => {
+    if (e.key !== 'Escape') return;
+    if (!$('#viewer').hidden) closeViewer();
+    else if (!$('#confirm').hidden) closeConfirm();
+  });
+  window.addEventListener('pagehide', flushSaves);
+  document.addEventListener('visibilitychange', () => { if (document.hidden) flushSaves(); });
+  // 请浏览器别自动清理这一批（iPhone 上长时间不打开可能会被清掉）
+  navigator.storage?.persist?.().catch(() => {});
+  // 太旧的浏览器：截图和照片认不了（需要 WebAssembly SIMD）
+  if (typeof WebAssembly !== 'object' || !WebAssembly.validate(new Uint8Array([0, 97, 115, 109, 1, 0, 0, 0, 1, 5, 1, 96, 0, 1, 123, 3, 2, 1, 0, 10, 10, 1, 8, 0, 65, 0, 253, 15, 253, 98, 11]))) {
+    notice(h('span', {}, '这个浏览器版本太旧，截图和照片认不了（电子发票 PDF 还可以）。请更新微信或系统，或者换用手机自带的浏览器打开。'));
+  }
 
   if (isWeChat) notice(h('span', {}, '在微信里打开时，导出的文件可能下载不了。建议点右上角「···」选「在浏览器打开」。'));
   if ('serviceWorker' in navigator && location.protocol === 'https:') {

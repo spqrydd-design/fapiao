@@ -2,7 +2,7 @@
 // 横版发票（约 1.6:1）一页两张；竖长图（如火车票截图）放得下就和别的图同页，放不下单独一页。
 // 不用 DOM、不用 Node 专有 API：浏览器（iOS Safari / 安卓 Chrome / 鸿蒙 / 微信内置）和 node 都能直接跑。
 // 返回 zip 字节（Uint8Array），由调用方包成 Blob 下载。
-import { zipSync, strToU8 } from 'fflate';
+import { zipSync, strToU8 } from '../vendor/fflate/index.js';
 
 // ---- 单位 ----
 const EMU_PER_TWIP = 635;            // 1 twip = 1/1440 英寸 = 635 EMU

@@ -1,5 +1,5 @@
 // 认字 / 读二维码的调用入口：优先放到后台线程；浏览器不支持时退回主线程。
-let worker = null, broken = false, seq = 0;
+let worker = null, broken = false, seq = 0, workerFails = 0;
 const pending = new Map();
 
 function workerOk() {
@@ -10,7 +10,8 @@ function getWorker() {
   if (worker) return worker;
   worker = new Worker(new URL('./ocr-worker.js', import.meta.url), { type: 'module' });
   worker.onmessage = (e) => {
-    const { id, progress, done, result, error } = e.data || {};
+    const { id, progress, done, result, error, ready } = e.data || {};
+    if (ready) { workerFails = 0; return; }
     const p = pending.get(id);
     if (!p) return;
     if (progress) p.onProgress?.(progress.got, progress.total);
@@ -18,11 +19,14 @@ function getWorker() {
   };
   worker.onerror = (e) => {
     e.preventDefault?.();
-    broken = true;
+    // 后台线程起不来（老浏览器，或者网络抖了一下没加载完）：这次在主线程重做；
+    // 连续失败两次才认定这个浏览器不支持，之后都用主线程
+    workerFails++;
+    if (workerFails >= 2) broken = true;
     const list = [...pending.values()];
     pending.clear();
+    try { worker?.terminate(); } catch { /* ignore */ }
     worker = null;
-    // 后台线程起不来（老浏览器），在主线程重做
     for (const p of list) p.retry().then(p.resolve, p.reject);
   };
   return worker;
@@ -35,6 +39,8 @@ async function main() {
       if (typeof OffscreenCanvas === 'undefined') eng.useDomCanvas();
       return { ...eng, ...qr };
     });
+    // 加载失败（比如网络抖动）不要记住，下次再试
+    mainEngine.catch(() => { mainEngine = null; });
   }
   return mainEngine;
 }

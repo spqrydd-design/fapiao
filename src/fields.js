@@ -10,15 +10,27 @@ export const norm = s => String(s || '')
   .replace(/[：﹕∶]/g, ':')
   .replace(/[，]/g, ',');
 
+ /** 票面上的各种标签：往右找值时碰到它们就停 */
+const LABEL_RE = /名称|识别号|信用代码|号码|代码|日期|地址|电话|开户行|账号|校验码|机器编号|开票人|收款人|复核|备注|[:]$/;
 const MONEY_RE = /[¥￥YV羊]?-?\d[\d,]*\.\d{2}(?!\d)/g;
-const UPPER_SET = new Set('零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正');
+const UPPER_SET = new Set('零壹贰叁肆伍陆柒捌玖拾佰仟万亿圆元角分整正负');
+const UPPER_DIGITS = /[零壹贰叁肆伍陆柒捌玖]/;
 
 /** 找标签后面的值：先看同一个框里标签后面的文字，再看同一行右边紧挨着的框 */
-function valueAfter(boxes, labelRe, valueRe, { below = false } = {}) {
+function valueAfter(boxes, labelRe, valueRe, opts = {}) {
   for (const b of boxes) {
+    const r = valueAfterBox(b, boxes, labelRe, valueRe, opts);
+    if (r) return r;
+  }
+  return null;
+}
+
+/** 只找某一个标签框 b 后面的值（找不到就返回 null，不去看别的同名标签） */
+function valueAfterBox(b, boxes, labelRe, valueRe, { below = false } = {}) {
+  {
     const t = norm(b.text);
     const m = labelRe.exec(t);
-    if (!m) continue;
+    if (!m) return null;
     const rest = t.slice(m.index + m[0].length).replace(/^:/, '');
     const v = valueRe.exec(rest);
     if (v) return { value: v[1] ?? v[0], box: b };
@@ -28,7 +40,9 @@ function valueAfter(boxes, labelRe, valueRe, { below = false } = {}) {
     // 值可能被拆成几段（如校验码 "60512 38274 91036 28475"），依次拼上右边的框再试
     let joined = rest;
     for (const o of right.slice(0, 5)) {
-      joined += norm(o.text).replace(/^:/, '');
+      const ot = norm(o.text);
+      if (LABEL_RE.test(ot)) break;
+      joined += ot.replace(/^:/, '');
       const v2 = valueRe.exec(joined);
       if (v2) return { value: v2[1] ?? v2[0], box: o };
     }
@@ -50,9 +64,12 @@ function moneyValues(text) {
 }
 
 function findTitle(boxes, pageH) {
+  const anchor = boxes.find(b => /发票号码|开票日期/.test(norm(b.text)));
+  const limit = anchor ? Math.max(pageH * 0.4, anchor.y + anchor.h * 4) : pageH * 0.4;
+  const top = anchor ? anchor.y - anchor.h * 8 : -Infinity;
   const cands = boxes.filter(b => {
     const t = norm(b.text);
-    return /发票|客票|行程单/.test(t) && !/号码|代码|开票|专用章|监制|联$/.test(t) && t.length <= 30 && b.y < pageH * 0.4;
+    return /发票|客票|行程单/.test(t) && !/号码|代码|开票|专用章|监制|联$/.test(t) && t.length <= 30 && b.y < limit && b.y > top;
   });
   cands.sort((a, b) => b.h - a.h);
   const best = cands[0];
@@ -104,7 +121,7 @@ function collectLabeled(boxes, labelRe, valueRe) {
     const t = norm(b.text);
     const m = labelRe.exec(t);
     if (!m) continue;
-    const r = valueAfter([b, ...boxes.filter(o => o !== b)], labelRe, valueRe);
+    const r = valueAfterBox(b, boxes, labelRe, valueRe);
     out.push({ box: b, value: r ? r.value : '', conf: Math.min(b.conf ?? 1, r?.box?.conf ?? 1) });
   }
   return out;
@@ -162,10 +179,10 @@ const cleanRate = s => {
 const NUM_TOKEN = /^[¥￥YV羊]?-?\d[\d,]*(\.\d+)?$/;
 /** 数字列里把形近字母换回数字：BB.49 → 88.49、2B.30 → 28.30、S → 5 */
 function fixDigits(t) {
-  const s = t.replace(/^[^\p{L}\p{N}¥￥*＊%％]+/u, '');
+  const s = t.replace(/^[^\p{L}\p{N}¥￥*＊%％\-−]+/u, '').replace(/^−/, '-');
   if (!/\d/.test(s) && !/^[SOlIZB]$/.test(s)) return s;
-  if (!/^[¥￥YV]?[\dBOoDQSlIZ.,，]+[%％]?$/.test(s)) return s;
-  const head = /^[¥￥YV]/.test(s) ? s[0] : '';
+  if (!/^-?[¥￥YV]?-?[\dBOoDQSlIZ.,，]+[%％]?$/.test(s)) return s;
+  const head = (/^-?[¥￥YV]?-?/.exec(s) || [''])[0];
   return head + s.slice(head.length).replace(/[B]/g, '8').replace(/[OoDQ]/g, '0').replace(/S/g, '5').replace(/[lI]/g, '1').replace(/Z/g, '2').replace(/，/g, ',');
 }
 const RATE_TOKEN = /^\d{1,2}(\.\d+)?[%％]$|免税|不征税|零税率|^\*{2,}$/;
@@ -207,7 +224,7 @@ function extractItems(rows, header, stopY) {
     for (const t of textToks) { const k = textColOf(t); cells[k] = cells[k] ? cells[k] + ' ' + t.text : t.text; }
     // 合计行（金额前带 ¥ 且没有名称）不是明细
     if (!cells.name && numToks.length && numToks.every(t => /^[¥￥YV羊]/.test(t.nt))) continue;
-    if (/合计/.test(norm(row.text)) || row.boxes.some(b => /^(合|台|含)?计$/.test(norm(b.text)))) continue;
+    if (/合[计計]|小计|总计|共计/.test(norm(row.text)) || row.boxes.some(b => /^(合|台|含)?[计計]$/.test(norm(b.text)))) continue;
     // 数字按语义分列：税率左边依次是 数量、单价、金额；右边是税额
     const ri = numToks.findIndex(t => RATE_TOKEN.test(t.nt));
     if (ri >= 0) {
@@ -326,7 +343,9 @@ export function extractFields(boxes, { pageW = 0, pageH = 0, source = 'ocr', qr 
   // 购买方 / 销售方
   const markers = partyMarkers(boxes);
   const names = collectLabeled(boxes, /^(?:名称|称)(?=:)/, /^(.+)$/).filter(n => n.value && !/^(项目|货物)/.test(n.value));
-  const ids = collectLabeled(boxes, /(?:统一社会信用代码|纳税人识别号|识别号)/, /([0-9A-Z〇]{15,20})/);
+  // 认字时税号里的字母偶尔被认成长得像的汉字（L→工），先换回来再取
+  const ids = collectLabeled(boxes.map(b => (/识别号|信用代码/.test(b.text) ? { ...b, text: b.text.replace(/(?<=[0-9A-Z])工(?=[0-9A-Z])/g, 'L') } : b)),
+    /(?:统一社会信用代码|纳税人识别号|识别号)/, /([0-9A-Z〇]{15,20})/);
   for (const list of [names, ids]) {
     const order = assignByOrder(list);
     list.forEach((it, i) => { it.party = assignParty(it.box, markers) || order[i]; });
@@ -344,7 +363,7 @@ export function extractFields(boxes, { pageW = 0, pageH = 0, source = 'ocr', qr 
       const fix = repairTaxId(it.value);
       f[key] = fix.value;
       if (fix.status === 'fixed') f.notes.push({ field: key, text: `税号${fix.note}` });
-      if (fix.status === 'bad') { f.uncertain.push(key); }
+      if (fix.status === 'bad' || (fix.value || '').length !== 18) { f.uncertain.push(key); }
       else lowConf(key, it.conf);
     } else f[key] = it.value;
   }
@@ -353,10 +372,10 @@ export function extractFields(boxes, { pageW = 0, pageH = 0, source = 'ocr', qr 
   const sumRow = rows.find(row => {
     const t = norm(row.text);
     if (/价税|大写|小写|统计|会计/.test(t)) return false;
-    return /合计/.test(t) || row.boxes.some(b => /^(合|台|含)?计$/.test(norm(b.text)));
+    return /合[计計]/.test(t) || row.boxes.some(b => /^(合|台|含)?[计計]$/.test(norm(b.text)));
   });
   if (sumRow) {
-    const labelX = Math.max(...sumRow.boxes.filter(b => /合|计|台/.test(norm(b.text))).map(b => b.x + b.w));
+    const labelX = Math.max(...sumRow.boxes.filter(b => /合|计|計|台/.test(norm(b.text))).map(b => b.x + b.w));
     const money = sumRow.boxes.filter(b => b.x >= labelX - 2).flatMap(b => moneyValues(b.text).map(v => ({ v, b })));
     if (money[0]) { f.amount_excl_tax = centsToStr(money[0].v); lowConf('amount_excl_tax', money[0].b.conf); }
     if (money[1]) { f.tax_amount = centsToStr(money[1].v); lowConf('tax_amount', money[1].b.conf); }
@@ -364,16 +383,32 @@ export function extractFields(boxes, { pageW = 0, pageH = 0, source = 'ocr', qr 
   }
   r = valueAfter(boxes, /小写\)?/, /(-?[¥￥Y]?-?\d[\d,]*\.\d{2})/);
   if (r) { f.total = centsToStr(toCents(r.value)); lowConf('total', r.box.conf); }
-  if (!r && /客票|行程单/.test(f.title || '')) {
-    // 铁路电子客票："票价:￥xx.xx"；机票行程单："合计 CNY xxx.xx"
-    const t = valueAfter(boxes, /票价|合计/, /^(?:CNY|¥|￥)?(-?\d[\d,]*\.\d{2})/);
-    if (t) { f.total = centsToStr(toCents(t.value)); lowConf('total', t.box.conf); }
+  if (!r) {
+    // 铁路电子客票："票价:￥xx.xx"；机票行程单："合计 CNY xxx.xx"（有的是表头在上、金额在下）
+    const ticket = /客票|行程单/.test(f.title || '') || boxes.some(b => /票价|旅客|乘车|航班|行程单/.test(norm(b.text)));
+    if (ticket) {
+      // 机票行程单先找"合计"（含燃油附加费、民航发展基金），火车票只有"票价"
+      const re = /^(?:CNY|¥|￥|Y)?(-?\d[\d,]*\.\d{2})/;
+      const t = valueAfter(boxes, /^合计/, re, { below: true }) || valueAfter(boxes, /票价/, re, { below: true });
+      if (t) { f.total = centsToStr(toCents(t.value)); lowConf('total', t.box.conf); }
+    }
   }
 
-  for (const b of boxes) {
-    const runs = norm(b.text).replace(/元/g, '圆').match(new RegExp(`[${[...UPPER_SET].join('')}]{2,}`, 'g')) || [];
-    const run = runs.sort((a, b2) => b2.length - a.length)[0];
-    if (run && /[圆角分]/.test(run) && parseUpper(run) != null) { f.total_in_words = run; lowConf('total_in_words', b.conf ?? 1); break; }
+  {
+    const label = boxes.find(b => /价税合计|大写/.test(norm(b.text)));
+    const cands = [];
+    for (const b of boxes) {
+      if (/名称|公司|店|厂|中心/.test(norm(b.text)) && !/[⊗ⓧⓍ⨂]/.test(b.text)) continue;
+      const runs = norm(b.text).replace(/元/g, '圆').match(new RegExp(`[${[...UPPER_SET].join('')}]{2,}`, 'g')) || [];
+      const run = runs.sort((a, b2) => b2.length - a.length)[0];
+      if (!run || !/[圆角分]/.test(run) || !UPPER_DIGITS.test(run) || parseUpper(run) == null) continue;
+      const near = (label && sameRow(b, label, 0.3)) || b === label || /[⊗ⓧⓍ⨂]/.test(b.text);
+      // 红字发票写成"（负数）壹佰…"：把负号带上
+      const neg = !run.startsWith('负') && /负/.test(norm(b.text).split(run)[0] || '');
+      cands.push({ b, run: neg ? '负' + run : run, score: (near ? 10 : 0) + run.length });
+    }
+    cands.sort((a, b2) => b2.score - a.score);
+    if (cands[0]) { f.total_in_words = cands[0].run; lowConf('total_in_words', cands[0].b.conf ?? 1); }
   }
 
   // 明细
@@ -432,16 +467,22 @@ export function reconcile(f, qr = null) {
  */
 function fixItems(f, items, amount, tax, total, note) {
   if (!items.length) return;
-  // 数量认成了字母（如 5→S）：用 金额÷单价 算回来，必须接近整数
+  // 数量：认成了字母（如 5→S），或者和 金额÷单价 对不上。
+  // 只有各行金额加起来正好等于合计金额（说明金额可信）时，才按 金额÷单价 改数量；
+  // 否则可能是金额认错了，交给下面按 数量×单价 改金额。
+  const amountsNow = items.map(it => toCents(it.amount));
+  const amountTarget0 = amount ?? (total != null && tax != null ? total - tax : null);
+  const amountsTrusted = amountTarget0 != null && amountsNow.every(v => v != null) && amountsNow.reduce((a, b) => a + b, 0) === amountTarget0;
   items.forEach((it, i) => {
     const q = toNum(it.quantity), p = toNum(it.unit_price), a = toCents(it.amount);
-    const off = q != null && p && a != null && Math.abs(Math.round(q * p * 100) - a) > Math.max(1, Math.abs(a) * 0.0005);
-    if ((q == null || off) && p && a != null) {
-      const qq = a / 100 / p;
-      if (qq > 0 && Math.abs(qq - Math.round(qq)) < 0.002) {
-        if (it.quantity) note(`items.${i}.quantity`, `第 ${i + 1} 行数量认成了"${it.quantity}"，按金额÷单价更正为 ${Math.round(qq)}`);
-        it.quantity = String(Math.round(qq));
-      }
+    if (!p || a == null) return;
+    const off = q != null && Math.abs(Math.round(q * p * 100) - a) > Math.max(1, Math.abs(a) * 0.0005);
+    // 有单价却没数量（认漏了），或数量认成了字母：直接算；数量是数字但对不上：只在金额可信时才改
+    if (q != null && !(off && amountsTrusted)) return;
+    const qq = a / 100 / p;
+    if (qq > 0 && Math.abs(qq - Math.round(qq)) < 0.002) {
+      note(`items.${i}.quantity`, it.quantity ? `第 ${i + 1} 行数量认成了"${it.quantity}"，按金额÷单价更正为 ${Math.round(qq)}` : `第 ${i + 1} 行数量没认出来，按金额÷单价补上 ${Math.round(qq)}`);
+      it.quantity = String(Math.round(qq));
     }
   });
   const taxTarget = tax ?? (total != null && amount != null ? total - amount : null);

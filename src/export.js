@@ -2,7 +2,7 @@
 import { buildXlsx } from './xlsx.js';
 import { buildDocx } from './docx.js';
 import { toCents, toNum } from './money.js';
-import { exportOrder, markDuplicates } from './order.js';
+import { exportOrder } from './order.js';
 import { verdict } from './checks.js';
 
 const money = v => { const c = toCents(v); return c == null ? (v || null) : c / 100; };
@@ -14,9 +14,9 @@ function mainItem(f) {
   return items.length > 1 ? `${name} 等 ${items.length} 项` : name;
 }
 
+/** records 已经去掉了重复的发票（见 main.js 的 counted()） */
 export function buildExcel(records) {
   const list = exportOrder(records);
-  markDuplicates(list);
   // 分类汇总
   const cats = new Map();
   for (const r of list) {
@@ -30,7 +30,7 @@ export function buildExcel(records) {
     const problems = (r.checks || []).filter(c => c.ok === false).map(c => c.text);
     return [i + 1, r.category, f.issue_date, f.invoice_number, f.title, f.seller_name, f.seller_tax_id, f.buyer_name, f.buyer_tax_id,
       money(f.amount_excl_tax), money(f.tax_amount), money(f.total), mainItem(f),
-      problems.length ? problems.join('；') : v.text, r.duplicateOf ? '与第 ' + r.duplicateOf + ' 张号码重复' : '', r.fileName + (r.pages > 1 ? ` 第${r.page}页` : '')];
+      problems.length ? problems.join('；') : v.text, r.fileName + (r.pages > 1 ? ` 第${r.page}页` : '')];
   });
   const itemRows = [];
   list.forEach((r, i) => (r.fields.items || []).forEach(it => itemRows.push([
@@ -52,7 +52,7 @@ export function buildExcel(records) {
           { header: '发票号码', width: 24, kind: 'text' }, { header: '发票类型', width: 24, kind: 'text' }, { header: '销售方', width: 30, kind: 'text' },
           { header: '销售方税号', width: 22, kind: 'text' }, { header: '购买方', width: 30, kind: 'text' }, { header: '购买方税号', width: 22, kind: 'text' },
           { header: '金额（不含税）', width: 14, kind: 'money' }, { header: '税额', width: 12, kind: 'money' }, { header: '价税合计', width: 14, kind: 'money' },
-          { header: '主要项目', width: 30, kind: 'text' }, { header: '核对结果', width: 30, kind: 'text' }, { header: '重复提醒', width: 16, kind: 'text' },
+          { header: '主要项目', width: 30, kind: 'text' }, { header: '核对结果', width: 30, kind: 'text' },
           { header: '文件名', width: 24, kind: 'text' },
         ],
         rows: detailRows,

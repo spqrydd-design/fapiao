@@ -2,18 +2,33 @@
 const DB = 'fapiao', VER = 1;
 let dbp = null;
 
+export let available = true;      // 本地数据库能不能用（不能用时页面照常工作，只是不保存）
+let failedAt = 0;
+
 function open() {
   if (dbp) return dbp;
+  // 刚打不开过：半分钟内别再等，直接当作不可用
+  if (!available && Date.now() - failedAt < 30000) return Promise.reject(new Error('indexedDB unavailable'));
   dbp = new Promise((resolve, reject) => {
-    if (!('indexedDB' in globalThis)) { reject(new Error('no indexedDB')); return; }
-    const req = indexedDB.open(DB, VER);
+    if (!('indexedDB' in globalThis)) { available = false; reject(new Error('no indexedDB')); return; }
+    // 打开数据库可能被别的标签页卡住：最多等 4 秒，不让整个页面卡死
+    const timer = setTimeout(() => { available = false; failedAt = Date.now(); reject(new Error('indexedDB open timeout')); }, 4000);
+    let req;
+    try { req = indexedDB.open(DB, VER); } catch (e) { clearTimeout(timer); available = false; reject(e); return; }
     req.onupgradeneeded = () => {
       const db = req.result;
       if (!db.objectStoreNames.contains('records')) db.createObjectStore('records', { keyPath: 'id' });
       if (!db.objectStoreNames.contains('meta')) db.createObjectStore('meta');
     };
-    req.onsuccess = () => resolve(req.result);
-    req.onerror = () => reject(req.error);
+    req.onsuccess = () => {
+      clearTimeout(timer);
+      const db = req.result;
+      // 别的标签页要升级/删除数据库时，主动让出连接，免得双方互相等着
+      db.onversionchange = () => { db.close(); dbp = null; };
+      available = true;
+      resolve(db);
+    };
+    req.onerror = () => { clearTimeout(timer); available = false; failedAt = Date.now(); reject(req.error); };
   });
   dbp.catch(() => { dbp = null; });
   return dbp;
