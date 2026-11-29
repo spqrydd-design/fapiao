@@ -30,7 +30,7 @@ export function buildExcel(records) {
     const problems = (r.checks || []).filter(c => c.ok === false).map(c => c.text);
     return [i + 1, r.category, f.issue_date, f.invoice_number, f.title, f.seller_name, f.seller_tax_id, f.buyer_name, f.buyer_tax_id,
       money(f.amount_excl_tax), money(f.tax_amount), money(f.total), mainItem(f),
-      problems.length ? problems.join('；') : v.text, r.fileName + (r.pages > 1 ? ` 第${r.page}页` : '')];
+      problems.length ? problems.join('；') : v.text, r.fileName + (r.pageLabel ? ` ${r.pageLabel}` : r.pages > 1 ? ` 第${r.page}页` : '')];
   });
   const itemRows = [];
   list.forEach((r, i) => (r.fields.items || []).forEach(it => itemRows.push([

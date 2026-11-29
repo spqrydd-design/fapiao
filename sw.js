@@ -1,7 +1,7 @@
 // 离线缓存：打开过一次以后，没网也能用（认字模型由 ocr-engine.js 自己缓存）。
 // 每次发布 VERSION 都会变（scripts/pack.mjs 自动改）。新版整套缓存好以后，
 // 等用户把页面全关掉、下次再打开时整体换成新版，避免新旧文件混着用。
-const VERSION = '20261129-1031';
+const VERSION = '20261129-1039';
 const LIBS_VERSION = 'libs-1';          // 第三方库（vendor/）换版本时手动改这个
 const SHELL = `fapiao-shell-${VERSION}`;
 const LIBS = `fapiao-${LIBS_VERSION}`;
@@ -10,7 +10,7 @@ const SHELL_FILES = [
   './', 'index.html', 'app.css', 'manifest.webmanifest', 'icons/icon.svg', 'icons/icon-192.png', 'icons/icon-180.png',
   'src/main.js', 'src/pipeline.js', 'src/layout.js', 'src/fields.js', 'src/money.js', 'src/categories.js', 'src/checks.js',
   'src/crop.js', 'src/ocr.js', 'src/ocr-worker.js', 'src/ocr-engine.js', 'src/qr.js', 'src/pdf.js', 'src/pdftext.js',
-  'src/store.js', 'src/order.js', 'src/export.js', 'src/xlsx.js', 'src/docx.js', 'src/polyfills.js', 'src/pdf-worker.js', 'vendor/fflate/index.js',
+  'src/store.js', 'src/order.js', 'src/export.js', 'src/xlsx.js', 'src/docx.js', 'src/polyfills.js', 'src/pdf-worker.js', 'src/docxin.js', 'vendor/fflate/index.js',
 ];
 
 self.addEventListener('install', e => {

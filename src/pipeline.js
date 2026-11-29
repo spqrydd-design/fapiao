@@ -11,6 +11,7 @@ const OCR_MAX = 1600;      // 认字用的图片长边（再大手机内存吃�
 const OCR_MIN = 1300;      // 太小的截图放大到这个尺寸再认
 
 export const isPdf = f => /pdf/i.test(f.type) || /\.pdf$/i.test(f.name || '');
+export const isWord = f => /wordprocessingml|msword|ms-word|rtf/i.test(f.type || '') || /\.(docx|doc|wps|rtf)$/i.test(f.name || '');
 export const isImage = f => /^image\//i.test(f.type) || /\.(jpe?g|png|webp|gif|bmp|heic|heif)$/i.test(f.name || '');
 
 function canvasOf(w, h) {
@@ -154,7 +155,7 @@ async function processImage(file, { model, onStatus }) {
   const image = await makeImage(pic);
   const cropped = !!rect || pic !== full;
   for (const c of new Set([pic, full, small])) { c.width = 0; c.height = 0; }
-  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped }];
+  return [{ ...finish(fields, qr), image, source: 'ocr', model, cropped, ocrLines: quads.length }];
 }
 
 /** 处理 PDF：每页取文字；扫描件（没有文字）才认字；"销货清单"之类的附页跟在前一张发票后面 */
@@ -203,11 +204,66 @@ async function processPdf(file, { model, onStatus }) {
   return out;
 }
 
+/**
+ * 处理 Word：取出里面贴的图片，按先后顺序每张当截图来认。
+ * 不像发票的图（logo、签名之类：没有发票号码、没有金额、也没有发票二维码）跳过。
+ */
+async function processWord(file, { model, onStatus }) {
+  onStatus?.({ phase: 'open' });
+  const { docxImages } = await import('./docxin.js');
+  const { images, skipped, hasText } = docxImages(new Uint8Array(await file.arrayBuffer()));
+  if (!images.length) {
+    if (skipped.length) throw new Error(`这个 Word 里的 ${skipped.length} 张图片都打不开（${skipped[0].reason}）。请把发票截图后再上传。`);
+    throw new Error(hasText ? '这个 Word 里没有图片，发票是文字形式的。请把发票截图后再上传。' : '这个 Word 里没有找到发票图片。');
+  }
+  const out = [];
+  let notInvoice = 0;
+  for (let i = 0; i < images.length; i++) {
+    onStatus?.({ phase: 'word', page: i + 1, pages: images.length });
+    const img = images[i];
+    const blob = new File([img.data], img.name, { type: img.type });
+    let recs;
+    try { recs = await processImage(blob, { model, onStatus }); }
+    catch { notInvoice++; continue; }
+    for (const r of recs) {
+      const f = r.fields;
+      // 像发票：认出了号码/金额/二维码/明细/标题；或者图上文字很多（可能是模糊的发票，留着让人核对）。
+      // 几乎没字的图（logo、签名、印章）才跳过
+      const looksLikeInvoice = f.invoice_number || f.total || r.qr || (f.items && f.items.length) || /发票|客票|行程单/.test(f.title || '') || (r.ocrLines || 0) >= 15;
+      if (!looksLikeInvoice) { notInvoice++; continue; }
+      out.push({ ...r, page: i + 1, pages: images.length, pageLabel: `第 ${i + 1} 张图` });
+    }
+  }
+  if (!out.length) throw new Error(`这个 Word 里的 ${images.length} 张图片都不像发票。如果确实是发票，请截图后再上传。`);
+  const notes = [];
+  if (notInvoice) notes.push(`这个 Word 里还有 ${notInvoice} 张图片不像发票（比如 logo、签名），已经跳过`);
+  if (skipped.length) notes.push(`另有 ${skipped.length} 张图片打不开（${skipped[0].reason}），已经跳过`);
+  for (const t of notes) out[0].fields.notes.push({ field: 'invoice_number', text: t });
+  return out;
+}
+
+/** 文件类型不明（安卓微信下载的文件常常没有类型、甚至没有扩展名）时，看文件开头几个字节 */
+export const isUnknownType = f => (!f.type || f.type === 'application/octet-stream') && !isPdf(f) && !isWord(f) && !isImage(f);
+async function sniffKind(file) {
+  const b = new Uint8Array(await file.slice(0, 16).arrayBuffer());
+  const s = String.fromCharCode(...b);
+  if (s.startsWith('%PDF')) return 'pdf';
+  if (b[0] === 0x50 && b[1] === 0x4b) return 'word';
+  if (b[0] === 0xd0 && b[1] === 0xcf && b[2] === 0x11 && b[3] === 0xe0) return 'word';
+  if ((b[0] === 0x89 && b[1] === 0x50) || (b[0] === 0xff && b[1] === 0xd8) || s.startsWith('GIF8') || (s.startsWith('RIFF') && s.slice(8, 12) === 'WEBP') || s.startsWith('BM') || s.slice(4, 12).includes('ftyphei') || s.slice(4, 12).includes('ftypmif')) return 'image';
+  return null;
+}
+
 export async function processFile(file, opts = {}) {
   const o = { model: 'tiny', ...opts };
   if (isPdf(file)) return processPdf(file, o);
+  if (isWord(file)) return processWord(file, o);
   if (isImage(file)) return processImage(file, o);
-  throw new Error('只支持图片（截图、照片）和 PDF 文件');
+  const kind = await sniffKind(file);
+  if (kind === 'pdf') return processPdf(file, o);
+  if (kind === 'word') return processWord(file, o);
+  if (kind === 'image') return processImage(file, o);
+  throw new Error('只支持图片（截图、照片）、PDF 和 Word 文件');
 }
 
 /** 用高精度模型重认一张（图片记录） */

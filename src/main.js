@@ -1,5 +1,5 @@
 // 页面逻辑：添加文件 → 排队处理 → 显示/修改 → 导出
-import { processFile, reOcr, needsBetterOcr, isPdf, isImage } from './pipeline.js';
+import { processFile, reOcr, needsBetterOcr, isPdf, isImage, isWord, isUnknownType } from './pipeline.js';
 import { runChecks, verdict, pruneUncertain } from './checks.js';
 import { CATEGORIES, categorize } from './categories.js';
 import { toCents, fmtMoney } from './money.js';
@@ -97,7 +97,7 @@ function addFiles(list) {
   if (!files.length) return;
   let skipped = 0;
   for (const f of files) {
-    if (!isPdf(f) && !isImage(f)) { skipped++; continue; }
+    if (!isPdf(f) && !isImage(f) && !isWord(f) && !isUnknownType(f)) { skipped++; continue; }
     const key = `${f.name}|${f.size}|${f.lastModified}`;
     // 之前没处理成的同一个文件：换成这次新加的
     const failed = state.records.find(r => r.fileKey === key && r.status === 'error');
@@ -108,7 +108,7 @@ function addFiles(list) {
     state.queue.push(r);
     persist(r);
   }
-  if (skipped) toast(`有 ${skipped} 个文件跳过了（不是图片/PDF，或已经加过）`);
+  if (skipped) toast(`有 ${skipped} 个文件跳过了（不是图片、PDF、Word，或已经加过）`);
   changed();
   render();
   pump();
@@ -137,6 +137,7 @@ async function pump() {
               showProgress(s.total ? `第一次使用，正在下载认字模型 ${mb(s.got)} / ${mb(s.total)} MB（只下载一次）`
                 : `第一次使用，正在下载认字模型，已下载 ${mb(s.got)} MB（只下载一次）`, s.total ? s.got / s.total : null);
             } else if (s.phase === 'pdf') showProgress(`${label()}（第 ${s.page}/${s.pages} 页）`, null);
+            else if (s.phase === 'word') showProgress(`${label()}（Word 里第 ${s.page}/${s.pages} 张图）`, null);
             else if (s.phase === 'ocr') showProgress(`${label()}（认字中）`, null);
           },
         });
@@ -159,6 +160,8 @@ async function pump() {
         console.error(err);
         if (!state.records.includes(r)) continue;
         r.status = 'error'; r.error = friendly(err); r.v++;
+        // 网络、内存这类问题重试可能就好了；文件格式的问题重试也没用
+        r.retryable = /网络|内存|没能处理/.test(r.error);
         persist(r);                       // 原文件一起留着，可以点"重试"
       }
       render();
@@ -182,7 +185,7 @@ function pickBetter(target, cand) {
 
 function friendly(err) {
   const m = String(err?.message || err || '');
-  if (/HEIC|打不开|PDF|只支持|没找到/.test(m)) return m;
+  if (/HEIC|打不开|PDF|只支持|没找到|Word|读不了|不像发票|没有图片|截图后/.test(m)) return m;
   if (/下载失败|fetch|network|Failed to fetch|import/i.test(m)) return '网络不太好，认字需要的文件没下载下来。请检查网络后点「重试」。';
   if (/memory|内存|allocation/i.test(m)) return '手机内存不够，处理不了这张图。可以换一张小一点的截图再试。';
   return '这张没能处理：' + m.slice(0, 80);
@@ -301,7 +304,7 @@ function buildCard(r) {
       h('div', { class: `state ${r.status === 'error' ? 'err' : ''}` },
         working ? h('span', { class: 'spin', 'aria-hidden': 'true' }) : null,
         h('span', { text: r.status === 'error' ? r.error : working ? '正在识别…' : '等前面的处理完' }),
-        r.status === 'error' && r.file ? h('button', { type: 'button', class: 'btn small', text: '重试', onclick: () => retry(r) }) : null,
+        r.status === 'error' && r.file && r.retryable !== false ? h('button', { type: 'button', class: 'btn small', text: '重试', onclick: () => retry(r) }) : null,
         r.status === 'error' ? h('button', { type: 'button', class: 'btn small ghost', text: '删除', onclick: () => removeRecord(r) }) : null),
     );
     return el;
