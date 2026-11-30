@@ -283,6 +283,44 @@ function extractItems(rows, header, stopY) {
   return items;
 }
 
+const STATION = /^[一-龥]{1,10}站$/;
+const SEAT = /(商务座|特等座|优选一等座|一等座|二等座|高级软卧|一等卧|二等卧|动卧|软卧|硬卧|软座|硬座|无座)/;
+
+/** 火车票：出发站 → 到达站、车次、开车时间、座位，例如 "北京南→上海虹桥 G101 2025-09-01 08:00 二等座" */
+function findTrip(boxes, rows) {
+  const T = boxes.map(b => ({ b, t: norm(b.text) }));
+  const st = T.filter(x => STATION.test(x.t) && !/(加油|服务|收费)站$/.test(x.t));
+  let best = null;
+  for (const a of st) {
+    for (const c of st) {
+      if (a === c || c.b.x <= a.b.x + a.b.w || !sameRow(a.b, c.b, 0.4)) continue;
+      const score = a.b.h + c.b.h - Math.abs(cy(a.b) - cy(c.b));
+      if (!best || score > best.score) best = { from: a, to: c, score };
+    }
+  }
+  let from = null, to = null, train = null;
+  if (best) {
+    from = best.from.t.slice(0, -1);
+    to = best.to.t.slice(0, -1);
+    const h = Math.max(best.from.b.h, best.to.b.h);
+    const left = best.from.b.x + best.from.b.w, right = best.to.b.x;
+    const tr = T.find(x => /^([GDCZTKSYL]\d{1,4}|\d{4})$/.test(x.t) && cx(x.b) > left && cx(x.b) < right && Math.abs(cy(x.b) - cy(best.from.b)) < h * 2);
+    if (tr) train = tr.t;
+  } else {
+    // 认字时整行连成了一个框："北京南站G101上海虹桥站"
+    for (const row of rows) {
+      const m = /([一-龥]{1,10})站([GDCZTKSYL]\d{1,4}|\d{4})([一-龥]{1,10})站/.exec(norm(row.text));
+      if (m) { [, from, train, to] = m; break; }
+    }
+  }
+  if (!from || !to) return null;
+  const all = rows.map(r => norm(r.text)).join('|');
+  const tm = /(\d{4})年(\d{1,2})月(\d{1,2})日\|?(\d{1,2}):(\d{2})\|?开/.exec(all);
+  const when = tm ? `${tm[1]}-${tm[2].padStart(2, '0')}-${tm[3].padStart(2, '0')} ${tm[4].padStart(2, '0')}:${tm[5]}` : '';
+  const seat = SEAT.exec(all)?.[1] || '';
+  return [`${from}→${to}`, train, when, seat].filter(Boolean).join(' ');
+}
+
 function findRemarks(boxes, rows) {
   const marker = boxes.find(b => /^备注$|^备$/.test(norm(b.text)));
   if (!marker) {
@@ -311,7 +349,7 @@ export function extractFields(boxes, { pageW = 0, pageH = 0, source = 'ocr', qr 
     title: null, doc_type: null, invoice_code: null, invoice_number: null, issue_date: null, check_code: null,
     buyer_name: null, buyer_tax_id: null, seller_name: null, seller_tax_id: null,
     amount_excl_tax: null, tax_amount: null, total: null, total_in_words: null,
-    items: [], remarks: '', issuer: null,
+    items: [], remarks: '', trip: null, issuer: null,
     notes: [], uncertain: [], source,
   };
   const lowConf = (key, conf) => { if (source === 'ocr' && conf < 0.9 && !f.uncertain.includes(key)) f.uncertain.push(key); };
@@ -420,6 +458,7 @@ export function extractFields(boxes, { pageW = 0, pageH = 0, source = 'ocr', qr 
   }
 
   f.remarks = findRemarks(boxes, rows);
+  if (/铁路|客票/.test(f.title || '') || boxes.some(b => /票价|乘车/.test(norm(b.text)))) f.trip = findTrip(boxes, rows);
   r = valueAfter(boxes, /开票人/, /^([一-龥A-Za-z·]{1,10})/);
   if (r) f.issuer = r.value;
 

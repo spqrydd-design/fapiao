@@ -185,6 +185,13 @@ function fmtDate(d) {
  */
 function resolveCell(raw, kind) {
   if (raw == null || raw === '') return null;
+  // 单元格自己指定类型（同一列里混着不同格式时用，比如表格下方的汇总区）
+  if (typeof raw === 'object' && !(raw instanceof Date) && (raw.kind === 'text' || NUMERIC_KINDS.has(raw.kind))) {
+    const { kind: k, ...rest } = raw;
+    const cell = resolveCell(typeof rest.formula === 'string' ? rest : rest.value, k);
+    if (cell) cell.k = k;
+    return cell;
+  }
   if (raw instanceof Date) raw = Number.isNaN(raw.getTime()) ? '' : fmtDate(raw);
   else if (typeof raw === 'object') {
     const f = typeof raw.formula === 'string' ? cleanXml(raw.formula).trim().replace(/^=/, '').trim() : '';
@@ -243,6 +250,7 @@ const FILLS = [
   '<fill><patternFill patternType="none"/></fill>', // 必须的第 0 个
   '<fill><patternFill patternType="gray125"/></fill>', // 必须的第 1 个
   '<fill><patternFill patternType="solid"><fgColor rgb="FFDDEBF7"/><bgColor indexed="64"/></patternFill></fill>', // 表头浅蓝
+  '<fill><patternFill patternType="solid"><fgColor rgb="FFF2F2F2"/><bgColor indexed="64"/></patternFill></fill>', // 小计行浅灰
 ];
 const BORDERS = [
   '<border><left/><right/><top/><bottom/><diagonal/></border>',
@@ -349,14 +357,30 @@ function quoteSheet(name) {
 
 /* ---------------- 单个工作表 ---------------- */
 
+// 数据区里可以用的行样式。nowrap：文字不换行，盖到右边空着的格子里（小计的说明文字、区块标题用）
+const ROW_STYLES = {
+  header: { styled: true, header: true, bold: true, fill: 2, border: 1, center: true },
+  subtotal: { styled: true, bold: true, fill: 3, nowrap: true },
+  total: { styled: true, bold: true, border: 2, nowrap: true },
+  section: { styled: true, bold: true, nowrap: true },
+  note: { styled: false, nowrap: true },
+};
+
 function buildSheet(sheet, sheetIndex, styles, sst) {
   const columns = Array.isArray(sheet.columns) ? sheet.columns : [];
   const rawRows = (Array.isArray(sheet.rows) ? sheet.rows : []).slice(0, MAX_ROWS - 2);
   const freeze = sheet.freezeHeader !== false;
 
+  // 行可以是数组（普通数据行），也可以是 { cells, style }：style 为 header / subtotal / total / section / note
+  const rowCells = (r) => (Array.isArray(r) ? r : r && typeof r === 'object' && Array.isArray(r.cells) ? r.cells : null);
+  const rowStyle = (r) => (r && !Array.isArray(r) && typeof r === 'object' && ROW_STYLES[r.style] ? r.style : null);
+
   // 列数 = 表头和数据行里最长的那个
   let ncols = columns.length;
-  for (const r of rawRows) if (Array.isArray(r)) ncols = Math.max(ncols, r.length);
+  for (const r of rawRows) {
+    const cells = rowCells(r);
+    if (cells) ncols = Math.max(ncols, cells.length);
+  }
   const totals = sheet.totals && typeof sheet.totals === 'object' ? sheet.totals : null;
   const labelCol = totals ? clamp(Math.trunc(Number(totals.labelCol) || 0), 0, MAX_COLS - 1) : 0;
   if (totals) ncols = Math.max(ncols, labelCol + 1);
@@ -377,8 +401,15 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
   // 先把所有数据单元格解析好（列宽、合计都要用）
   const data = rawRows.map((r) => {
     const out = new Array(ncols).fill(null);
-    if (Array.isArray(r)) for (let c = 0; c < ncols; c++) out[c] = resolveCell(r[c], kinds[c]);
+    const cells = rowCells(r);
+    if (cells) for (let c = 0; c < ncols; c++) out[c] = resolveCell(cells[c], kinds[c]);
     return out;
+  });
+  const styleOf = rawRows.map(rowStyle);
+  // span: [起始列, 结束列]（从 0 数）——带样式的行只给这几列里的空格子上底色 / 边框
+  const spanOf = rawRows.map((r) => {
+    const sp = r && !Array.isArray(r) && typeof r === 'object' && Array.isArray(r.span) ? r.span.map((x) => Math.trunc(Number(x))) : null;
+    return sp && sp.length === 2 && sp.every(Number.isInteger) ? sp : null;
   });
   const nData = data.length;
   const firstData = 2;
@@ -398,7 +429,9 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
     );
     for (const c of sumCols) {
       let sum = 0;
-      for (const row of data) sum += cellNumber(row[c]);
+      data.forEach((row, i) => {
+        if (!styleOf[i]) sum += cellNumber(row[c]);
+      });
       sum = tidy(sum);
       const L = colName(c);
       // 没有数据行时不能写 SUM(C2:C1)（会变成循环引用），直接写 0
@@ -416,7 +449,10 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
       continue;
     }
     let w = headers[c] ? textWidth(headers[c]) * 1.1 + 3 : 0; // 表头加粗 + 筛选按钮
-    for (const row of data) if (row[c]) w = Math.max(w, cellWidth(row[c], kinds[c]) + 2);
+    // 小计 / 标题这类不换行的行，文字本来就会盖到右边的空格子里，不参与列宽估算
+    data.forEach((row, i) => {
+      if (row[c] && !ROW_STYLES[styleOf[i]]?.nowrap) w = Math.max(w, cellWidth(row[c], row[c].k || kinds[c]) + 2);
+    });
     if (totalsCells && totalsCells[c]) w = Math.max(w, cellWidth(totalsCells[c], kinds[c]) * 1.1 + 2);
     colChars.push(clamp(Math.ceil(w), 6, 60));
   }
@@ -431,11 +467,12 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
 
   /** 写一个单元格；返回 [xml, 需要的行数] */
   const cellXml = (ref, cell, base, c) => {
-    const numFmt = base.header ? 0 : NUMFMT_ID[kinds[c]] || 0; // 表头不套数字格式
+    const kind = (cell && cell.k) || kinds[c];
+    const numFmt = base.header ? 0 : NUMFMT_ID[kind] || 0; // 表头不套数字格式
     if (!cell) return [base.styled ? `<c r="${ref}" s="${styles.get({ ...base, numFmt })}"/>` : '', 1];
     if (cell.t === 's') {
-      const lines = wrapLines(cell.v, c);
-      const textFmt = !base.header && kinds[c] === 'text' ? TEXT_FMT : 0;
+      const lines = base.nowrap ? 1 : wrapLines(cell.v, c);
+      const textFmt = !base.header && kind === 'text' ? TEXT_FMT : 0;
       const s = styles.get({ ...base, numFmt: textFmt, wrap: lines > 1 || base.wrap });
       if (sst) return [`<c r="${ref}" s="${s}" t="s"><v>${sst.add(cell.v)}</v></c>`, lines];
       return [`<c r="${ref}" s="${s}" t="inlineStr"><is>${tElem(cell.v)}</is></c>`, lines];
@@ -451,11 +488,12 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
   };
 
   /** 写一整行；多行文字的行给出固定行高，保证不会自动排版的预览器也显示完整 */
-  const rowXml = (r, cells, base) => {
+  const rowXml = (r, cells, base, span = null) => {
     let body = '';
     let lines = 1;
     for (let c = 0; c < ncols; c++) {
-      const [x, n] = cellXml(colName(c) + r, cells[c], base, c);
+      const outside = span && (c < span[0] || c > span[1]);
+      const [x, n] = cellXml(colName(c) + r, cells[c], outside && !cells[c] ? DATA : base, c);
       body += x;
       lines = Math.max(lines, n);
     }
@@ -465,20 +503,23 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
   };
 
   const DATA = { styled: false };
-  const HEAD = { styled: true, header: true, bold: true, fill: 2, border: 1, center: true };
+  const HEAD = ROW_STYLES.header;
   const TOTAL = { styled: true, bold: true, border: 2 };
 
   let sheetData = '';
   if (hasHeader) sheetData += rowXml(1, headers.map((h) => (h ? { t: 's', v: h } : null)), HEAD);
   data.forEach((cells, i) => {
-    sheetData += rowXml(firstData + i, cells, DATA);
+    sheetData += rowXml(firstData + i, cells, ROW_STYLES[styleOf[i]] || DATA, spanOf[i]);
   });
   if (totalsCells) sheetData += rowXml(totalsRow, totalsCells, TOTAL);
 
   const lastCol = colName(Math.max(0, ncols - 1));
   const lastRow = totals ? totalsRow : hasHeader ? lastData : 1;
   const dimension = hasHeader ? `A1:${lastCol}${lastRow}` : 'A1';
-  const filterRef = hasHeader ? `A1:${lastCol}${lastData}` : null;
+  // autoFilter: false 不加筛选按钮；filterRows: n 只让前 n 行数据参与筛选（下面的汇总区不参与）
+  const filterLast =
+    Number.isInteger(sheet.filterRows) && sheet.filterRows >= 0 ? Math.min(lastData, sheet.filterRows + 1) : lastData;
+  const filterRef = hasHeader && sheet.autoFilter !== false ? `A1:${lastCol}${filterLast}` : null;
 
   // 冻结首行
   const view = hasHeader && freeze
@@ -518,7 +559,7 @@ function buildSheet(sheet, sheetIndex, styles, sst) {
     ignored +
     '</worksheet>';
 
-  return { xml, filterRef: filterRef && `$A$1:$${lastCol}$${lastData}` };
+  return { xml, filterRef: filterRef && `$A$1:$${lastCol}$${filterLast}` };
 }
 
 /* ---------------- 包装各个部件 ---------------- */
@@ -573,9 +614,13 @@ function appPropsXml(names) {
  * @param {Array<{
  *   name: string,
  *   columns: Array<{ header: string, width?: number, kind?: 'text'|'number'|'money'|'int'|'percent' }>,
- *   rows: Array<Array<string|number|null|undefined|{ formula: string, value?: number|string }>>,
+ *   rows: Array<Row | { cells: Row, style: 'header'|'subtotal'|'total'|'section'|'note', span?: [number, number] }>,
+ *     Row = Array<string|number|null|undefined|{ formula?: string, value?: number|string, kind?: 列类型 }>
+ *     （单元格写 kind 可以覆盖这一列的类型；带 style 的行不计入 totals）
  *   totals?: { label: string, labelCol?: number, sumCols: number[] },
  *   freezeHeader?: boolean,
+ *   autoFilter?: boolean,        false = 不加筛选按钮
+ *   filterRows?: number,         只让前 n 行数据参与筛选
  * }>} opts.sheets
  * @param {string} [opts.title]          文档属性：标题
  * @param {string} [opts.creator]        文档属性：作者

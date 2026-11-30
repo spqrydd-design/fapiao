@@ -165,6 +165,7 @@ button, input, select, textarea { font: inherit; color: inherit; }
   padding: 2px 4px; font-size: 13px; max-width: 8em;
 }
 .seller { font-weight: 600; overflow: hidden; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; word-break: break-all; }
+.what { font-size: 14px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .meta { font-size: 13px; color: var(--ink-2); overflow-wrap: anywhere; }
 .meta .seq:not(:empty)::after { content: " · "; }
 .amount { font-size: 18px; font-weight: 700; text-align: right; white-space: nowrap; margin-left: auto; }
@@ -219,6 +220,7 @@ details.more[open] > summary::after { content: "收起"; }
 .field.mono input { font-family: var(--font-num); letter-spacing: .02em; }
 .field.unsure input, .field.unsure textarea, td.unsure input { background: var(--warn-soft); border-bottom-color: var(--warn); }
 .field .tip { font-size: 12px; color: var(--warn); }
+.field .hint { font-size: 12px; color: var(--ink-2); }
 
 .items-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--rule-soft); border-radius: 8px; }
 table.items { border-collapse: collapse; min-width: 640px; width: 100%; font-size: 13px; }

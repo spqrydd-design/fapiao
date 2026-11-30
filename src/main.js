@@ -5,6 +5,7 @@ import { CATEGORIES, categorize } from './categories.js';
 import { toCents, fmtMoney } from './money.js';
 import { modelCached } from './ocr.js';
 import { exportOrder, markDuplicates } from './order.js';
+import { describe, autoDescribe } from './describe.js';
 import * as store from './store.js';
 
 const $ = s => document.querySelector(s);
@@ -194,8 +195,10 @@ function pickBetter(target, cand) {
   if (score(cand) > score(target)) return false;
   const keepCat = target.categoryManual ? target.category : null;
   const keepInfo = (target.fields?.notes || []).filter(n => n.kind === 'info');
+  const keepPurpose = target.fields?.purpose;
   Object.assign(target, cand);
   if (keepCat) target.category = keepCat;
+  if (keepPurpose) target.fields.purpose = keepPurpose;
   if (keepInfo.length) target.fields.notes = [...keepInfo, ...(target.fields.notes || []).filter(n => n.kind !== 'info')];
   return true;
 }
@@ -338,6 +341,7 @@ function buildCard(r) {
           h('span', { class: 'pill-slot' }),
           h('div', { class: 'amount num' })),
         h('div', { class: 'seller' }),
+        h('div', { class: 'what', hidden: true }),
         h('div', { class: 'meta' }, h('span', { class: 'seq' }), h('span', { class: 'info' })))),
   );
   const det = h('details', { class: 'more' }, h('summary', { text: '对照原图核对、修改' }));
@@ -376,6 +380,8 @@ function refreshHead(r, el) {
   }
   const seller = el.querySelector('.seller');
   if (seller) seller.textContent = f.seller_name || f.title || r.fileName;
+  const what = el.querySelector('.what');
+  if (what) { const t = describe(f); what.textContent = t; what.hidden = !t; }
   const info = el.querySelector('.info');
   if (info) info.textContent = [f.issue_date, f.invoice_number].filter(Boolean).join(' · ') || '日期、号码没认出来';
   const amt = el.querySelector('.amount');
@@ -395,7 +401,7 @@ function checkItems(r) {
 }
 
 const FIELD_DEFS = [
-  ['title', '票据类型', 'wide'], ['issue_date', '开票日期'], ['invoice_number', '发票号码', 'mono'], ['invoice_code', '发票代码', 'mono'],
+  ['title', '票据类型', 'wide'], ['purpose', '具体事项（写进 Excel）', 'wide'], ['issue_date', '开票日期'], ['invoice_number', '发票号码', 'mono'], ['invoice_code', '发票代码', 'mono'],
   ['seller_name', '销售方', 'wide'], ['seller_tax_id', '销售方税号', 'mono'], ['buyer_name', '购买方', 'wide'], ['buyer_tax_id', '购买方税号', 'mono'],
   ['amount_excl_tax', '金额（不含税）', 'mono'], ['tax_amount', '税额', 'mono'], ['total', '价税合计', 'mono'], ['total_in_words', '大写金额', 'wide'],
   ['check_code', '校验码', 'mono'], ['remarks', '备注', 'wide area'],
@@ -422,8 +428,10 @@ function buildDetail(r) {
     const input = cls.includes('area')
       ? h('textarea', { id, rows: 2, dataset: { key }, value: f[key] ?? '' })
       : h('input', { id, type: 'text', dataset: { key }, value: f[key] ?? '', autocomplete: 'off', spellcheck: 'false', inputMode: /amount|tax_amount|total$/.test(key) ? 'decimal' : undefined });
+    const hint = key === 'purpose' ? h('span', { class: 'hint', text: '不填就用发票上的项目（框里灰字）；也可以写用途，比如“招待客户”' }) : null;
+    if (key === 'purpose') input.placeholder = autoDescribe(f) || '比如：招待客户、出差住宿';
     grid.append(h('div', { class: `field ${cls} ${unsure ? 'unsure' : ''}` },
-      h('label', { for: id, text: label }), input, unsure ? h('span', { class: 'tip', text: '看不太清，请对照原图' }) : null));
+      h('label', { for: id, text: label }), input, unsure ? h('span', { class: 'tip', text: '看不太清，请对照原图' }) : hint));
   }
   wrap.append(grid);
   if (f.items?.length) {
@@ -458,6 +466,8 @@ function buildDetail(r) {
     e.target.closest('.field, td')?.classList.remove('unsure');
     e.target.closest('.field')?.querySelector('.tip')?.remove();
     pruneUncertain(f, r.qr);
+    const purpose = wrap.querySelector('[data-key="purpose"]');
+    if (purpose && key !== 'purpose') purpose.placeholder = autoDescribe(f) || '比如：招待客户、出差住宿';
     r.checks = runChecks(f, { qr: r.qr });
     if (!r.categoryManual) r.category = categorize(f);
     r.editRev = (r.editRev || 0) + 1;
