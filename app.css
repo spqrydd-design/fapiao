@@ -220,7 +220,6 @@ details.more[open] > summary::after { content: "收起"; }
 .field.mono input { font-family: var(--font-num); letter-spacing: .02em; }
 .field.unsure input, .field.unsure textarea, td.unsure input { background: var(--warn-soft); border-bottom-color: var(--warn); }
 .field .tip { font-size: 12px; color: var(--warn); }
-.field .hint { font-size: 12px; color: var(--ink-2); }
 
 .items-wrap { overflow-x: auto; -webkit-overflow-scrolling: touch; border: 1px solid var(--rule-soft); border-radius: 8px; }
 table.items { border-collapse: collapse; min-width: 640px; width: 100%; font-size: 13px; }
