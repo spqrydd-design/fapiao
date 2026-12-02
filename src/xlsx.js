@@ -438,7 +438,7 @@ class StringTable {
 const nameKey = (s) => s.normalize('NFKC').toLowerCase();
 
 /** 表名：去掉 []:*?/\ 和非法字符，最长 31，不能以 ' 开头结尾，不能叫 History，大小写不敏感地去重 */
-function sanitizeSheetNames(sheets) {
+export function sanitizeSheetNames(sheets) {
   const used = new Set();
   return sheets.map((sh, i) => {
     // 空白和 ' 要一起剥：先 trim 再去 ' 会漏掉 " 'abc" 这种（剥完空格后又以 ' 开头 → Excel 判为损坏）

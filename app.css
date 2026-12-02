@@ -149,7 +149,8 @@ button, input, select, textarea { font: inherit; color: inherit; }
 
 /* 发票卡片 */
 .list { display: flex; flex-direction: column; gap: 12px; }
-.group-title { margin: 8px 2px 0; font-size: 14px; color: var(--rule); font-weight: 600; letter-spacing: .05em; display: flex; justify-content: space-between; }
+.group-title { margin: 8px 2px 0; font-size: 14px; color: var(--rule); font-weight: 600; letter-spacing: .05em; display: flex; justify-content: space-between; gap: 12px; }
+.group-title span:first-child { overflow-wrap: anywhere; }
 .group-title .num { color: var(--ink-2); font-weight: 400; }
 .card {
   background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); box-shadow: var(--shadow);

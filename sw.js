@@ -1,7 +1,7 @@
 // 离线缓存：打开过一次以后，没网也能用（认字模型由 ocr-engine.js 自己缓存）。
 // 每次发布 VERSION 都会变（scripts/pack.mjs 自动改）。新版整套缓存好以后，
 // 等用户把页面全关掉、下次再打开时整体换成新版，避免新旧文件混着用。
-const VERSION = '20261202-1738';
+const VERSION = '20261202-1812';
 const LIBS_VERSION = 'libs-1';          // 第三方库（vendor/）换版本时手动改这个
 const SHELL = `fapiao-shell-${VERSION}`;
 const LIBS = `fapiao-${LIBS_VERSION}`;

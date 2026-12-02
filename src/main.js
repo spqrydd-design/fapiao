@@ -4,7 +4,7 @@ import { runChecks, verdict, pruneUncertain } from './checks.js';
 import { CATEGORIES, categorize } from './categories.js';
 import { toCents, fmtMoney } from './money.js';
 import { modelCached } from './ocr.js';
-import { exportOrder, markDuplicates } from './order.js';
+import { exportOrder, markDuplicates, buyerOf } from './order.js';
 import { describe } from './describe.js';
 import * as store from './store.js';
 
@@ -13,7 +13,7 @@ const state = { records: [], queue: [], busy: false, filter: 'all', batchId: nul
 const urls = new Map();            // 记录 id → 缩略图地址
 const fullUrls = new Map();        // 记录 id → 大图地址（展开核对时用）
 const cardEls = new Map();         // 记录 id → 卡片元素
-const groupEls = new Map();        // 类别 → 分组标题元素
+const groupEls = new Map();        // 购买方 → 分组标题元素
 const saveTimers = new Map();      // 记录 id → 延迟保存的计时器
 
 // ---------- 小工具 ----------
@@ -238,17 +238,19 @@ function renderSummary() {
   const list = all.filter(r => !r.duplicateOf);
   $('#summary').hidden = !all.length;
   if (!all.length) return;
-  const cats = new Map();
+  const buyer = buyerOf(all);
+  const groups = new Map();
   let total = 0;
   for (const r of list) {
-    const c = cats.get(r.category) || { n: 0, t: 0 };
+    const b = buyer.get(r);
+    const c = groups.get(b.key) || { name: b.name, n: 0, t: 0 };
     c.n++; c.t += toCents(r.fields.total) || 0; total += toCents(r.fields.total) || 0;
-    cats.set(r.category, c);
+    groups.set(b.key, c);
   }
   $('#sum-total').textContent = fmtMoney(total);
   $('#sum-count').textContent = `共 ${list.length} 张`;
-  $('#sum-cats').replaceChildren(...[...cats.entries()].map(([cat, c]) =>
-    h('li', {}, h('b', { text: cat }), `${c.n} 张`, h('span', { class: 'num', text: '¥' + fmtMoney(c.t) }))));
+  $('#sum-cats').replaceChildren(...[...groups.values()].map(c =>
+    h('li', {}, h('b', { text: c.name }), `${c.n} 张`, h('span', { class: 'num', text: '¥' + fmtMoney(c.t) }))));
   const warn = list.filter(r => verdict(r).level === 'warn').length;
   const dup = all.length - list.length;
   const parts = [];
@@ -278,18 +280,21 @@ function renderList() {
   const seqOf = new Map(ordered.filter(r => !r.duplicateOf).map((r, i) => [r.id, i + 1]));
   const nodes = [];
   for (const r of pending) nodes.push(card(r));
-  let lastCat = null;
-  const catTotals = new Map();
-  for (const r of ordered) { if (r.duplicateOf) continue; const t = catTotals.get(r.category) || 0; catTotals.set(r.category, t + (toCents(r.fields.total) || 0)); }
+  let lastKey = null;
+  const buyer = buyerOf(ordered);
+  const groupTotals = new Map();
+  for (const r of ordered) { if (r.duplicateOf) continue; const k = buyer.get(r).key; groupTotals.set(k, (groupTotals.get(k) || 0) + (toCents(r.fields.total) || 0)); }
   const shown = state.filter === 'warn' ? ordered.filter(needsLook) : ordered;
   if (state.filter === 'warn' && !shown.length && !pending.length && ordered.length) nodes.push(h('p', { class: 'empty-filter', text: '都核对好了，没有需要看的。' }));
   for (const r of shown) {
     const seq = seqOf.get(r.id);
-    if (r.category !== lastCat) {
-      lastCat = r.category;
-      let g = groupEls.get(r.category);
-      if (!g) { g = h('h3', { class: 'group-title' }, h('span', { text: r.category }), h('span', { class: 'num' })); groupEls.set(r.category, g); }
-      g.lastChild.textContent = '¥' + fmtMoney(catTotals.get(r.category) || 0);
+    const b = buyer.get(r);
+    if (b.key !== lastKey) {
+      lastKey = b.key;
+      let g = groupEls.get(b.key);
+      if (!g) { g = h('h3', { class: 'group-title' }, h('span'), h('span', { class: 'num' })); groupEls.set(b.key, g); }
+      g.firstChild.textContent = b.name;
+      g.lastChild.textContent = '¥' + fmtMoney(groupTotals.get(b.key) || 0);
       nodes.push(g);
     }
     const el = card(r);
@@ -583,7 +588,7 @@ async function doExport(kind, btn) {
   try {
     const ex = await import('./export.js');
     const dups = done().filter(r => r.duplicateOf); // counted() 刚标过重复
-    const bytes = kind === 'xlsx' ? ex.buildExcel(recs, { batchName: name, duplicates: dups }) : await ex.buildWord(recs);
+    const bytes = kind === 'xlsx' ? ex.buildExcel(recs, { batchName: name, duplicates: dups, ordered: true }) : await ex.buildWord(recs, { ordered: true });
     const filename = kind === 'xlsx' ? `发票统计-${name}.xlsx` : `发票原件-${name}.docx`;
     const how = await saveFile(bytes, filename, kind);
     if (how === 'cancelled') return;
