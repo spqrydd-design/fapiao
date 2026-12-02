@@ -256,6 +256,12 @@ function renderSummary() {
   if (dup) parts.push(`另有 ${dup} 张和前面的发票号码重复，没算进合计，也不会导出`);
   $('#sum-attention').hidden = !parts.length;
   $('#sum-attention').textContent = parts.join('；');
+  // 重复的发票号码单独列出来：号码、传了几次、算在第几张
+  const dupCount = new Map();
+  for (const r of all) if (r.duplicateOf) dupCount.set(r.duplicateOf, (dupCount.get(r.duplicateOf) || 1) + 1);
+  $('#sum-dups').hidden = !dupCount.size;
+  $('#sum-dups-list').replaceChildren(...[...dupCount.entries()].sort((a, b) => a[0] - b[0]).map(([seq, n]) =>
+    h('li', {}, h('span', { class: 'mono', text: list[seq - 1]?.fields.invoice_number || '（号码没认出来）' }), ` 传了 ${n} 次，只算第 ${seq} 张`)));
 }
 
 function renderList() {
@@ -576,7 +582,8 @@ async function doExport(kind, btn) {
   btn.disabled = true; btn.textContent = '正在生成…';
   try {
     const ex = await import('./export.js');
-    const bytes = kind === 'xlsx' ? ex.buildExcel(recs, { batchName: name }) : await ex.buildWord(recs);
+    const dups = done().filter(r => r.duplicateOf); // counted() 刚标过重复
+    const bytes = kind === 'xlsx' ? ex.buildExcel(recs, { batchName: name, duplicates: dups }) : await ex.buildWord(recs);
     const filename = kind === 'xlsx' ? `发票统计-${name}.xlsx` : `发票原件-${name}.docx`;
     const how = await saveFile(bytes, filename, kind);
     if (how === 'cancelled') return;

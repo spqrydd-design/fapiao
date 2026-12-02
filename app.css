@@ -135,6 +135,10 @@ button, input, select, textarea { font: inherit; color: inherit; }
 .chips b { color: var(--rule); font-weight: 600; }
 .chips .num { font-size: 13px; color: var(--ink-2); }
 .attention { margin: 0; font-size: 14px; color: var(--warn); }
+.dups { font-size: 13px; color: var(--ink-2); }
+.dups-title { margin: 0 0 4px; font-weight: 600; color: var(--warn); }
+.dups ul { margin: 0; padding-left: 1.2em; display: flex; flex-direction: column; gap: 2px; }
+.dups .mono { font-family: var(--font-num); color: var(--ink); overflow-wrap: anywhere; }
 
 /* 空状态 */
 .empty { padding: 4px 2px; color: var(--ink-2); }

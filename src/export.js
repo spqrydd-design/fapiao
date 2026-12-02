@@ -50,7 +50,7 @@ function dateRange(list) {
  * 最后是总计和分类汇总。金额都写成公式（Excel 里改了某张的金额，小计、汇总会跟着变），
  * 同时带上算好的值，手机预览、微信预览这类不会算公式的也能看到数字。
  */
-function mainSheet(list, batchName) {
+function mainSheet(list, batchName, dups = []) {
   // 列：A 序号 B 类别 C 开票日期 D 发票号码 E 发票类型（专票 / 普票） F 开票单位 G 金额 H 税额 I 价税合计 J 核对情况
   const columns = [
     { header: '序号', width: 6, kind: 'int', ...C }, { header: '类别', width: 10, kind: 'text', ...C },
@@ -112,12 +112,36 @@ function mainSheet(list, batchName) {
     sum('E', all.tax / 100, 'money'), sum('F', all.tot / 100, 'money'), sum('G', all.tot ? 1 : 0, 'percent')] });
   if (all.tot) rows.push({ style: 'note', cells: [null, `价税合计（大写）：${toUpper(all.tot)}`] });
 
-  const sub = [dateRange(list), `共 ${list.length} 张`, `价税合计 ¥${fmtMoney(all.tot)}`, '序号和 Word 里发票的顺序一致'].filter(Boolean).join('　·　');
+  // 重复的发票：同一个发票号码传了不止一次。每个号码列一行：序号（明细里留下的那一张）、传了几次、号码等
+  const dupCount = new Map(); // 序号 → 一共传了几次
+  for (const d of dups) if (d.duplicateOf) dupCount.set(d.duplicateOf, (dupCount.get(d.duplicateOf) || 1) + 1);
+  rows.push(null);
+  rows.push({ style: 'section', cells: [dupCount.size ? { value: `重复的发票（多传了 ${dups.length} 张，已去掉）`, color: RED } : '重复的发票'] });
+  if (!dupCount.size) {
+    rows.push({ style: 'note', cells: ['这一批没有重复的发票。'] });
+  } else {
+    rows.push({ style: 'note', cells: [`下面这 ${dupCount.size} 个发票号码在这一批里传了不止一次。每张只算一次（就是上面明细里同一序号的那一行），多出来的 ${dups.length} 张没有算进合计，也没有放进 Word。`] });
+    const SPAN_D = [0, 6];
+    rows.push({ style: 'header', span: SPAN_D, cells: ['序号', '传了几次', '开票日期', '发票号码', '发票类型', '开票单位', '价税合计'] });
+    for (const [seq, n] of [...dupCount.entries()].sort((a, b) => a[0] - b[0])) {
+      const r = list[seq - 1];
+      if (!r) continue;
+      const f = r.fields;
+      rows.push({ span: SPAN_D, cells: [seq, { value: `${n} 次`, color: RED }, f.issue_date, f.invoice_number, kindCell(r),
+        f.seller_name || (invoiceKind(r) ? null : f.title), money(f.total)] });
+    }
+  }
+
+  const sub = [dateRange(list), `共 ${list.length} 张`, `价税合计 ¥${fmtMoney(all.tot)}`, dups.length ? `另有 ${dups.length} 张重复，没算进合计（见表格最下面）` : '',
+    '序号和 Word 里发票的顺序一致'].filter(Boolean).join('　·　');
   return { name: '明细和汇总', title: { text: `发票统计表${batchName ? `（${batchName}）` : ''}`, sub }, columns, rows, filterRows };
 }
 
-/** records 已经去掉了重复的发票（见 main.js 的 counted()）；batchName 写在标题里 */
-export function buildExcel(records, { batchName = '' } = {}) {
+/**
+ * records 已经去掉了重复的发票（见 main.js 的 counted()）；batchName 写在标题里；
+ * duplicates：被去掉的重复发票（每张带 duplicateOf = 明细里留下的那张的序号），在第一张表最下面单独列出来
+ */
+export function buildExcel(records, { batchName = '', duplicates = [] } = {}) {
   const list = exportOrder(records);
   const detailRows = list.map((r, i) => {
     const f = r.fields;
@@ -131,7 +155,7 @@ export function buildExcel(records, { batchName = '' } = {}) {
   return buildXlsx({
     theme: 'report',
     sheets: [
-      mainSheet(list, batchName),
+      mainSheet(list, batchName, duplicates),
       {
         name: '商品明细',
         title: { text: '商品明细', sub: '每张发票上的每一行商品或服务　·　发票序号就是第一张表的序号' },
