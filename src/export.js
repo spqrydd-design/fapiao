@@ -48,12 +48,18 @@ function dateRange(list) {
   return dates[0] === dates.at(-1) ? `开票日期 ${dotDate(dates[0])}` : `开票日期 ${dotDate(dates[0])} 至 ${dotDate(dates.at(-1))}`;
 }
 
-/** 报账日期：写月份数字。这一批的名字里有月份就用它（"11月报销"、"2026-11-29"），否则用导出那天的月份 */
-export function reportMonth(batchName, now = new Date()) {
-  const s = String(batchName || '');
-  const m = /(\d{1,2})\s*月/.exec(s) || /\d{4}\s*[-./年]\s*(\d{1,2})(?!\d)/.exec(s);
-  const n = m ? +m[1] : 0;
-  return n >= 1 && n <= 12 ? n : now.getMonth() + 1;
+/**
+ * 报账日期：按 年.月.日 写，月和日前面不补 0（2026 年 12 月 1 号 → 2026.12.1）。
+ * 这一批的名字里有完整日期就用它（默认的批次名就是当天日期，比如 "2026-12-01"），否则用导出那天。
+ */
+export function reportDate(batchName, now = new Date()) {
+  const m = /(\d{4})\s*[-./年]\s*(\d{1,2})\s*[-./月]\s*(\d{1,2})/.exec(String(batchName || ''));
+  if (m) {
+    const [y, mo, d] = [+m[1], +m[2], +m[3]];
+    const dt = new Date(y, mo - 1, d);
+    if (dt.getFullYear() === y && dt.getMonth() === mo - 1 && dt.getDate() === d) return `${y}.${mo}.${d}`;
+  }
+  return `${now.getFullYear()}.${now.getMonth() + 1}.${now.getDate()}`;
 }
 
 const LIST_REF = /^[(（]?(详见|见).*清单[)）]?$/;
@@ -86,16 +92,16 @@ export function contentText(f) {
  *   序号（第几张发票，和网页上的"第 N 张"、Word 里的顺序一致）| 报账日期 | 开票日期 | 发票号 | 内容 | 票据类型 | 金额 | 税额 | 合计
  * 金额写成公式（Excel 里改了某张的金额，合计会跟着变），同时带上算好的值，手机预览这类不会算公式的也能看到数字。
  */
-function buyerSheet(g, name, { month, seqOf, batchName }) {
+function buyerSheet(g, name, { reportDay, seqOf, batchName }) {
   const columns = [
-    { header: '序号', width: 6, kind: 'int', ...C }, { header: '报账日期', width: 9, kind: 'int', ...C },
+    { header: '序号', width: 6, kind: 'int', ...C }, { header: '报账日期', width: 11, kind: 'text', ...C },
     { header: '开票日期', width: 12, kind: 'text', ...C }, { header: '发票号', width: 24, kind: 'text', ...C },
     { header: '内容', width: 32, kind: 'text' }, { header: '票据类型（普票，专票）', width: 13, kind: 'text', ...C },
     { header: '金额', width: 14, kind: 'money' }, { header: '税额', width: 12, kind: 'money' }, { header: '合计', width: 14, kind: 'money' },
   ];
   const rows = g.recs.map(r => {
     const f = r.fields;
-    return [seqOf.get(r), month, dotDate(f.issue_date), f.invoice_number, contentText(f), kindCell(r), money(f.amount_excl_tax), money(f.tax_amount), money(f.total)];
+    return [seqOf.get(r), reportDay, dotDate(f.issue_date), f.invoice_number, contentText(f), kindCell(r), money(f.amount_excl_tax), money(f.tax_amount), money(f.total)];
   });
   const n = rows.length, last = DATA_ROW + n - 1;
   const sum = (col, cents) => (n ? { formula: `SUM(${col}${DATA_ROW}:${col}${last})`, value: cents / 100 } : 0);
@@ -157,7 +163,7 @@ function summarySheet(groups, list, dups, { batchName, buyer, seqOf }) {
  * records：要导出的发票（已经去掉重复的，见 main.js 的 counted()）。
  * ordered：records 已经按 exportOrder 排好（网页里传 true，保证序号和网页上的"第 N 张"一样）。
  * duplicates：被去掉的重复发票（每张带 duplicateOf = 留下的那张的序号），在"汇总"里单独列出来。
- * batchName：写在标题里；里面有月份（"11月"、"2026-11-29"）就当报账月份。
+ * batchName：写在标题里；里面有完整日期（"2026-11-29"）就当报账日期，否则报账日期用导出那天（now）。
  */
 export function buildExcel(records, { batchName = '', duplicates = [], ordered = false, now = new Date() } = {}) {
   const list = ordered ? [...records] : exportOrder(records);
@@ -176,9 +182,9 @@ export function buildExcel(records, { batchName = '', duplicates = [], ordered =
   // 表名：每个购买方一张（名字太长、有特殊字符、重名的，按 Excel 的规矩改一下），最后是汇总和两张参考表
   const names = sanitizeSheetNames([...groups.map(g => ({ name: g.name })), { name: '汇总' }, { name: '商品明细' }, { name: '完整信息' }]);
   groups.forEach((g, i) => { g.sheet = names[i]; });
-  const month = reportMonth(batchName, now);
+  const reportDay = reportDate(batchName, now);
   const sheets = groups.map(g => {
-    const sh = buyerSheet(g, g.sheet, { month, seqOf, batchName });
+    const sh = buyerSheet(g, g.sheet, { reportDay, seqOf, batchName });
     g.ref = sh.ref;
     delete sh.ref;
     return sh;
